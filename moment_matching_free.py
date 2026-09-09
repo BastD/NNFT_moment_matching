@@ -117,6 +117,21 @@ class AffineCoupling(nn.Module):
             return torch.cat([z1, z2 * torch.exp(ls) + t], 1)
         return torch.cat([z1 * torch.exp(ls) + t, z2], 1)
 
+class MLPSampler(nn.Module):
+    def __init__(self, dim, hidden=256, depth=3):
+        super().__init__()
+        layers, d = [], dim
+        for _ in range(depth):
+            layers += [nn.Linear(d, hidden), nn.SiLU()]
+            d = hidden
+        layers += [nn.Linear(d, dim)]
+        self.net = nn.Sequential(*layers)
+        self.log_scale = nn.Parameter(torch.zeros(dim))   # voie directe pour le rescaling
+        nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)
+
+    def sample(self, n):
+        eps = torch.randn(n, self.log_scale.numel(), device=self.log_scale.device)
+        return (eps + self.net(eps)) * self.log_scale.exp()
 
 class FlowModel(nn.Module):
     """RealNVP affine. On n'utilise QUE l'echantillonnage : aucun log-det
@@ -163,7 +178,7 @@ def sd_residuals(theta, w, eye, want_quartic=False):
     n = theta.shape[0]
     mu = theta.mean(0)
     C = theta.T @ theta / n
-    R1 = w * mu
+    R1 = torch.sqrt(w) * mu 
     R2 = w[:, None] * C - eye
     R4 = None
     if want_quartic:
@@ -269,7 +284,8 @@ def main():
     w = k2 + a.m2                      # w_a = k_a^2 + m^2
     dim = w.numel()
     eye = torch.eye(dim, device=dev)
-    omega = 1.0 / w                    # preconditionnement : sinon les grands k dominent
+    #omega = 1.0 / w                    # preconditionnement : sinon les grands k dominent
+    omega = torch.ones_like(w)  
     sigma_exact = 1.0 / torch.sqrt(w)  # LA reponse, utilisee seulement en diagnostic
 
     print(f"Device: {dev}")
@@ -280,7 +296,8 @@ def main():
     if a.model == "diag_gauss":
         model = DiagGauss(dim, a.init_log_std).to(dev)
     else:
-        model = FlowModel(dim, a.n_flow_layers, a.hidden_dim).to(dev)
+        #model = FlowModel(dim, a.n_flow_layers, a.hidden_dim).to(dev)
+        model = MLPSampler(dim, a.n_flow_layers, a.hidden_dim).to(dev)
     print(f"Params: {sum(q.numel() for q in model.parameters())}")
 
     d0 = diagnostics(model, w, eye, omega, a.n_val_samples, a.batch_size, sigma_exact)
