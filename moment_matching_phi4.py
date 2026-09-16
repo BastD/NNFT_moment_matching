@@ -1,5 +1,4 @@
 """Moment matching pour la theorie phi^4 : identites de Schwinger-Dyson ou KSD.
-
 ===========================================================================
 ORGANISATION DU FICHIER
 ===========================================================================
@@ -11,87 +10,60 @@ ORGANISATION DU FICHIER
   6. Diagnostics a haute statistique
   7. Signal et bruit du gradient a parametres fixes
   8. Main : options, boucle d'entrainement, sorties
-
 ===========================================================================
 CONVENTIONS
 ===========================================================================
 Action :
-
     S = int dx [ 1/2 (d phi)^2 + 1/2 m^2 phi^2 + lambda phi^4 ]
-
 et NON lambda phi^4 / 4. Une chaine HMC comparee avec l'autre convention
 echantillonne une theorie differente d'un facteur 24 sur le couplage.
-
 Le champ est parametre par ses modes de Fourier reels dans une base
 ORTHONORMEE {e_a} sur [0,L]^d :
-
     phi(x) = sum_a theta_a e_a(x),      int e_a e_b = delta_ab.
-
 Deux consequences utilisees partout :
   * Pi_a := int e_a phi = theta_a exactement ;
   * D_a  := int e_a dS/dphi = dS/dtheta_a exactement.
 C'est vrai UNIQUEMENT parce que la parametrisation est une isometrie. Pour
 un reseau general il faudrait projeter explicitement les deux quantites, et
 c'est le seul endroit du fichier a changer.
-
 Le score de la cible est s = -D, sans constante de normalisation.
-
 ===========================================================================
 IDENTITES DE SCHWINGER-DYSON
 ===========================================================================
 Pour toute sonde O(theta) reguliere, l'integration par parties dans
 l'integrale de chemin donne exactement
-
     < D_a O > = < dO / dtheta_a >.                                    (*)
-
 Le fichier en implemente quatre niveaux, tous ecrits en coordonnees
 BLANCHIES z_a = Pi_a / sigma_a et Dz_a = sigma_a D_a, avec sigma FIXE
 (covariance de Hartree si elle existe, covariance libre sinon). Le
 blanchiment est un changement de coordonnees a sigma constant : il ne
 remplace pas la cible par Hartree et ne deplace aucun zero de (*).
-
     O = 1            ->  R1_a  = <Dz_a>
     O = z_b          ->  R2_ab = <Dz_a z_b> - delta_ab
     O = H3(z_b)      ->  R4_ab = <Dz_a H3(z_b)> - 3 delta_ab <z_b^2 - 1>
                          avec H3(z) = z^3 - 3z
-    O = (phi^3)_0    ->  R6_a  = <Dz_a Y> - 3 c3 sigma_a <(phi^2)_a>
-
-POURQUOI R6. La gaussienne de Hartree est solution EXACTE de R2 = 0, sur
-toutes les composantes : Hartree est precisement la fermeture par Wick de
-la premiere equation de la hierarchie SD. Mesure sur une grille a
-1e6 echantillons : ||R2||^2 = 1.6e-5 au minimum, soit zero au bruit pres.
-R2 ne porte donc AUCUNE information au-dela de Hartree, tout en apportant
-une forte courbure qui y ramene. R4, sonde mono-mode, n'y remedie pas : son
-minimum en chi2 tombe du mauvais cote.
-
-La sonde O = (phi^3)_0 monte d'un cran dans la hierarchie. Son membre de
-gauche contient 4 lambda <(phi^3)_a (phi^3)_b>, une fonction a six points
-avec melange complet des modes. Hartree a epuise son unique parametre sur
-la premiere equation : il ne lui reste aucune liberte pour satisfaire
-celle-ci, et il la viole par construction.
-
-Explicitement, avec e_0 = 1/sqrt(V) (mode constant, k_0 = 0) :
-
-    d/dtheta_a (phi^3)_0 = 3 int e_0 e_a phi^2 = (3/sqrt(V)) (phi^2)_a
-
-donc (*) donne  < D_a (phi^3)_0 > = (3/sqrt(V)) < (phi^2)_a >.
-
-On normalise la sonde par une constante FIXE c3 = 1/(sqrt(V) * n3), ou n3
-est l'ecart-type de (phi^3)_0 sous la reference de Hartree, estime une
-seule fois au demarrage. Fixe = pas de biais d'estimateur. On pose alors
-Y = c3 * T avec T = int phi^3 dx, et
-
-    R6_a = <Dz_a Y> - 3 c3 sigma_a <(phi^2)_a>.
-
-Verification independante disponible : 4 lambda (phi^3)_0 = D_0 - m^2 theta_0,
-puisque k_0^2 = 0. Le fichier ne s'en sert pas, mais c'est le test a faire
-en cas de doute sur la normalisation.
-
-COUT. T et (phi^2)_a sortent du MEME objet : (phi^2)_a = (1/3) dT/dtheta_a.
-La projection passe par autograd, donc elle est l'adjoint exact de
-theta_to_phi_grid : aucun risque d'erreur de convention FFT. Le surcout est
-d'un backward supplementaire sur une grille deja construite.
-
+    O_b = T_b / n3_b ->  R6_ab = <Dz_a O_b> - 3 sigma_a W_ab / n3_b
+                         T_b = int e_b phi^3, pour TOUS les modes b
+                         W_ab = int e_a e_b <phi^2>
+POURQUOI R6. Hartree satisfait R2=0 mais ne satisfait en general pas ces
+identites cubiques a lambda>0. Elles sondent des correlations jusqu'a six
+points avec melange des modes. Une hierarchie SD tronquee ne garantit
+cependant pas a elle seule l'identification de toute la distribution.
+La derivee de la sonde est exactement :
+    dT_b/dtheta_a = 3 int e_a e_b phi^2.
+Avec e_0 = 1/sqrt(V), la colonne b=0 contient l'ancienne sonde mono-mode :
+    T_0 = (int phi^3)/sqrt(V),
+    dT_0/dtheta_a = (3/sqrt(V)) int e_a phi^2.
+n3_b est l'ecart-type de T_b sous la reference gaussienne. Le vecteur n3
+est estime UNE SEULE FOIS, puis fige. La variable cubic_scale contient
+desormais ce vecteur de DENOMINATEURS, et non l'ancien multiplicateur c3.
+Verification independante de la projection, pour chaque mode b :
+    4 lambda T_b = D_b - (k_b^2 + m^2) theta_b.
+La base sur la grille est obtenue par theta_to_phi_grid(I), puis les
+projections T_b et W_ab par contractions. W est lineaire en phi^2 : on
+moyenne la grille avant de contracter, sans tenseur (batch, dim, dim).
+R6 est maintenant une matrice (dim, dim). Le poids --w6 multiplie la SOMME
+sur toutes ses composantes ; son echelle differe de la version mono-mode.
 ===========================================================================
 ESTIMATEURS
 ===========================================================================
@@ -101,18 +73,14 @@ sigma ~ sqrt(6) : a n = 1e6 ce biais vaut ~0.02, du meme ordre que le
 signal cherche, et il derive avec les parametres du modele, donc il
 fabrique de fausses tendances. sd_loss croise donc DEUX batches
 independants :
-
     E[ R_a . R_b ] = ||R||^2   exactement.
-
 Meme logique pour la KSD, qui est une U-statistique excluant i = j.
-
 ===========================================================================
 OPTIONS QUI CHANGENT LA PHYSIQUE DU RUN
 ===========================================================================
 --w4 / --w6 : poids de ||R4||^2 et ||R6||^2. A --w4 0 --w6 0 la perte se
   reduit a R1 et R2, dont Hartree est solution exacte : le run ne peut
   alors RIEN trouver d'autre que Hartree.
-
 --z2 : chaque configuration recoit un signe GLOBAL aleatoire. La
   distribution echantillonnee devient q_sym = (q + q_reflechie)/2, ce qui
   est exact puisque la cible est paire. Deux consequences :
@@ -120,18 +88,15 @@ OPTIONS QUI CHANGENT LA PHYSIQUE DU RUN
     * E[R1] = 0 devient une identite exacte (sonde impaire, cible paire),
       donc le terme R1 de la perte SD n'apporte plus que de la variance.
       --sd_drop_r1 le retire.
-
 --accum K : K sous-batches accumules avant opt.step(). Outil de MEMOIRE.
   Pour une U-statistique, K sous-batches de B ont
       Var = 4 zeta1 / (KB) + K * 2 zeta2 / (KB)^2
   contre 4 zeta1 / N + 2 zeta2 / N^2 pour un unique batch de N = KB :
   jamais mieux. La perte SD etant lineaire en B, K > 1 ne s'y justifie
   jamais ; la KSD etant en O(B^2) memoire, c'est parfois la seule voie.
-
 --grad_diag_batches : mesure signal et bruit du gradient a parametres
   GELES. Ne fait aucun pas d'optimisation et restaure l'etat aleatoire.
   Le SNR du pas reel vaut snr_per_batch * sqrt(accum).
-
 Reprise d'un checkpoint : --init_from out/model_latest.pt, en redonnant
 les MEMES options d'action et d'architecture (elles sont conservees dans
 out/model_latest_config.json ; le .pt ne contient que les poids).
@@ -145,26 +110,22 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
-
 # =============================================================================
 # 1. Base de Fourier, action, sondes de champ
 # =============================================================================
 class FourierBasis(nn.Module):
     """Base de Fourier reelle orthonormee sur [0,L]^d.
-
     Indexation 1D :  0     -> 1/sqrt(L)                     (mode constant)
                      2j-1  -> sqrt(2/L) cos(2 pi j x / L)
                      2j    -> sqrt(2/L) sin(2 pi j x / L)
     En dimension d, la base est le produit tensoriel de d copies, indexee en
     ordre C : l'indice global 0 est donc le mode constant, e_0 = 1/sqrt(V),
     et k2_vec[0] = 0. Les deux faits sont utilises par la sonde R6.
-
     Buffers :
       k2_vec  (dim,)          -> k_a^2 pour chaque mode
       _M_1d   (2N+1, dim_1d)  -> passage base reelle cos/sin -> modes de
                                  Fourier complexes, par axe
     """
-
     def __init__(self, n_modes, L, space_dim):
         super().__init__()
         self.n_modes, self.L, self.space_dim = n_modes, L, space_dim
@@ -191,7 +152,6 @@ class FourierBasis(nn.Module):
         else:
             raise ValueError("space_dim must be 1, 2 or 3")
         self.register_buffer('k2_vec', torch.tensor(k2, dtype=torch.float32))
-
         # cos_j = (e^{ijx} + e^{-ijx})/2, sin_j = (e^{ijx} - e^{-ijx})/(2i),
         # avec le facteur sqrt(2/L) de normalisation.
         N = n_modes
@@ -206,15 +166,12 @@ class FourierBasis(nn.Module):
         self.register_buffer('_M_1d', M)
         self.n_fft = 2 * N + 1
 
-
 def theta_to_phi_grid(theta, basis):
     """theta -> phi evalue sur une grille (n_pad)^d, avec n_pad = 4N+1.
-
     n_pad = 4N+1 est le SEUIL MINIMAL pour que la somme de Riemann soit
     exacte : phi a des modes jusqu'a N, donc phi^4 et e_a phi^3 jusqu'a 4N,
     et il faut n_pad > 4N pour eviter le repliement. Verifie numeriquement :
     3N+1 -> 23 % d'erreur, 4N+1 -> erreur machine (5.7e-16).
-
     Renvoie (phi, n_pad). Le facteur n_pad^d compense la normalisation 1/n^d
     de torch.fft.ifftn, de sorte que phi(x) = sum_k A_k exp(2i pi k x / n).
     """
@@ -236,7 +193,6 @@ def theta_to_phi_grid(theta, basis):
     phi = torch.fft.ifftn(torch.fft.ifftshift(arr, dim=fd), dim=fd).real
     return phi * (n_pad ** d), n_pad
 
-
 def compute_action(theta, basis, m2, lam):
     """S(theta), exacte (pas d'erreur de discretisation) grace a n_pad=4N+1."""
     d = basis.space_dim
@@ -247,38 +203,28 @@ def compute_action(theta, basis, m2, lam):
     phi, n_pad = theta_to_phi_grid(theta, basis)
     return S + lam * (phi ** 4).sum(dim=tuple(range(1, d + 1))) * (V / n_pad ** d)
 
-
 def field_probes(theta, basis, m2, lam, want_cubic=False, create_graph=True):
     """Un seul passage sur la grille pour tout ce dont les pertes ont besoin.
-
-    Renvoie (Pi, D, T, phi2_proj) :
-
+    Renvoie (Pi, D, T, P2x) :
         Pi_a       = int e_a phi      = theta_a          (base orthonormee)
         D_a        = int e_a dS/dphi  = dS/dtheta_a
-        T          = int phi^3 dx                        (None si pas demande)
-        phi2_proj  = int e_a phi^2 dx                    (None si pas demande)
-
-    phi2_proj n'est PAS recalcule a la main : c'est (1/3) dT/dtheta. Passer
-    par autograd garantit que la projection est l'adjoint EXACT de
-    theta_to_phi_grid, donc aucune erreur possible de convention FFT,
-    d'ifftshift ou de facteur de mesure. Verification :
-        dT/dtheta_a = (V/n_pad^d) sum_x 3 phi^2 e_a = 3 int e_a phi^2.
-
+        T_b        = int e_b phi^3 dx, forme (batch, dim)
+        P2x        = phi^2 sur la grille aplatie, forme (batch, n_pad^d)
+    T et P2x valent None si want_cubic=False. La projection utilise la base
+    echantillonnee par la meme synthese FFT que le champ. La derivee de T_b
+    est 3 int e_a e_b phi^2 ; sd_residuals la contracte apres moyenne du batch.
     create_graph=True est necessaire quand le resultat entre dans une perte
     dont on derivera par rapport aux parametres du modele (double backward).
-    Les diagnostics utilisent False : pas de graphe, donc pas de pic de RAM
-    a 500k echantillons.
+    Les diagnostics utilisent False et detachent les sorties a chaque bloc.
     """
     d = basis.space_dim
     if lam == 0.0 and not want_cubic:
         # Theorie libre : D est analytique, la grille est inutile.
         return theta, (basis.k2_vec.unsqueeze(0) + m2) * theta, None, None
-
     V = basis.L ** d
     axes = tuple(range(1, d + 1))
     phi, n_pad = theta_to_phi_grid(theta, basis)
     meas = V / n_pad ** d                    # poids de la somme de Riemann
-
     S = 0.5 * ((basis.k2_vec.unsqueeze(0) + m2) * theta ** 2).sum(1)
     if lam != 0.0:
         S = S + lam * (phi ** 4).sum(axes) * meas
@@ -287,115 +233,122 @@ def field_probes(theta, basis, m2, lam, want_cubic=False, create_graph=True):
                              retain_graph=(create_graph or want_cubic))
     if not want_cubic:
         return theta, D, None, None
-
-    # Deuxieme backward sur le MEME graphe avant : seul le backward est paye
-    # une seconde fois, la FFT ne l'est pas.
-    T = (phi ** 3).sum(axes) * meas
-    G, = torch.autograd.grad(T.sum(), theta, create_graph=create_graph)
-    return theta, D, T, G / 3.0
-
+    E, _ = basis_on_grid(basis)
+    flat = phi.reshape(phi.shape[0], -1)
+    T = (flat ** 3) @ E.T * meas          # (n, dim) : T_b = int e_b phi^3
+    P2x = (flat ** 2)                     # (n, n_pad^d) : phi^2(x)
+    return theta, D, T, P2x
 
 def score_and_probes(theta, basis, m2, lam, create_graph=True):
     """(Pi, D) seuls. Conserve pour la KSD et les appels historiques."""
     Pi, D, _, _ = field_probes(theta, basis, m2, lam, want_cubic=False,
                                create_graph=create_graph)
     return Pi, D
-
-
+@torch.no_grad()
 def cubic_probe_scale(basis, sigma_ref, m2, lam, n_samples=65536,
                       device="cpu", seed=20240917):
-    """Constante de normalisation c3 = 1 / (sqrt(V) * n3) de la sonde R6.
-
-    n3 = ecart-type de (phi^3)_0 sous la reference gaussienne de covariance
-    sigma_ref. Estimee UNE SEULE FOIS au demarrage, puis figee : un facteur
-    d'echelle dependant du batch reintroduirait un biais dans l'estimateur
-    apparie. Le tirage utilise son propre generateur pour ne pas decaler la
-    graine du run.
-    """
-    dim = basis.dim
-    d = basis.space_dim
-    V = basis.L ** d
-    axes = tuple(range(1, d + 1))
+    """n3_b = ecart-type de T_b = int e_b phi^3 sous la gaussienne de
+    covariance sigma_ref. Renvoie le vecteur n3 (dim,), fige."""
+    if n_samples < 2:
+        raise ValueError("La normalisation cubique demande au moins 2 tirages.")
+    E, meas = basis_on_grid(basis)
     gen = torch.Generator(device='cpu').manual_seed(seed)
-    acc, done, bs = 0.0, 0, 8192
+    s1 = torch.zeros(basis.dim, device=device)
+    s2 = torch.zeros(basis.dim, device=device)
+    done, bs = 0, 8192
     while done < n_samples:
         nb = min(bs, n_samples - done)
-        eps = torch.randn(nb, dim, generator=gen).to(device)
+        eps = torch.randn(nb, basis.dim, generator=gen).to(device)
         with torch.no_grad():
-            phi, n_pad = theta_to_phi_grid(eps * sigma_ref.unsqueeze(0), basis)
-            T = (phi ** 3).sum(axes) * (V / n_pad ** d)
-            acc += float((T ** 2).sum())
+            phi, _ = theta_to_phi_grid(eps * sigma_ref.unsqueeze(0), basis)
+            T = (phi.reshape(nb, -1) ** 3) @ E.T * meas
+            s1 += T.sum(0)
+            s2 += (T ** 2).sum(0)
         done += nb
-    n3 = math.sqrt(acc / done / V)           # ecart-type de (phi^3)_0 = T/sqrt(V)
-    if not math.isfinite(n3) or n3 <= 0.0:
+    var = (s2 / done - (s1 / done) ** 2).clamp_min(0.0)
+    n3 = torch.sqrt(var)
+    if not torch.isfinite(n3).all() or (n3 <= 0).any():
         raise SystemExit("Normalisation de la sonde cubique non exploitable.")
-    return 1.0 / (math.sqrt(V) * n3), n3
-
-
+    return n3.detach()
+def basis_on_grid(basis):
+    """E de forme (dim, n_pad^d) : les e_a evaluees sur la grille, plus la
+    mesure de quadrature. Mise en cache sur l'objet basis.
+    On passe par theta_to_phi_grid plutot que de reconstruire les cos/sin a
+    la main : la projection est alors l'adjoint EXACT de la synthese, donc
+    aucune erreur possible de convention FFT, d'ifftshift ou de facteur.
+    """
+    if getattr(basis, '_E_grid', None) is None:
+        with torch.no_grad():
+            E, n_pad = theta_to_phi_grid(
+                torch.eye(basis.dim, device=basis.k2_vec.device), basis)
+            basis._E_grid = E.reshape(basis.dim, -1)
+            basis._meas = (basis.L ** basis.space_dim) / n_pad ** basis.space_dim
+    return basis._E_grid, basis._meas
 # =============================================================================
 # 2. Residus de Schwinger-Dyson et perte associee
 # =============================================================================
+
+def _cubic_residual_from_moments(DzY_mean, phi2_mean, basis,
+                                 sigma_probe, cubic_scale):
+    """Meme contraction R6 pour l'entrainement et les diagnostics.
+
+    DzY_mean : <Dz_a T_b/n3_b>, forme (dim, dim).
+    phi2_mean : <phi^2(x)>, sur la grille aplatie.
+    cubic_scale : vecteur FIXE n3_b, forme (dim,).
+    """
+    E, meas = basis_on_grid(basis)
+    W = (E * phi2_mean.unsqueeze(0)) @ E.T * meas
+    return (DzY_mean
+            - 3.0 * sigma_probe.unsqueeze(1) * W / cubic_scale.unsqueeze(0))
+
 def sd_residuals(Pi, D, sigma_probe, eye, want_quartic=False,
-                 T=None, phi2_proj=None, cubic_scale=None):
+                 T=None, phi2_proj=None, cubic_scale=None, basis=None):
     """Residus SD en coordonnees blanchies, moyennes sur le batch.
-
     Avec z_a = Pi_a / sigma_a et Dz_a = sigma_a D_a :
-
         R1_a  = <Dz_a>
         R2_ab = <Dz_a z_b> - delta_ab
         R4_ab = <Dz_a H3(z_b)> - 3 delta_ab <z_b^2 - 1>,  H3(z) = z^3 - 3z
-        R6_a  = <Dz_a Y> - 3 c3 sigma_a <(phi^2)_a>,      Y = c3 T
-
+        R6_ab = <Dz_a T_b/n3_b> - 3 sigma_a <int e_a e_b phi^2> / n3_b
     sigma_probe est FIXE et ne recoit pas de gradient : le blanchiment ne
     deplace donc aucun zero des identites SD.
-
-    R4 est une matrice (dim, dim) = 2401 composantes a dim=49, dont la
-    symetrie de la cible annule la quasi-totalite : elles n'apportent que du
-    bruit. R6 n'est qu'un vecteur (dim,), donc 49 composantes seulement.
-    C'est aussi, a signal egal, beaucoup moins de bruit dimensionnel.
+    R4 et R6 sont des matrices (dim, dim). Pour R6, le nom historique
+    phi2_proj designe desormais P2x, la grille phi^2 non projetee, et
+    cubic_scale designe le vecteur n3 des ecarts-types de reference.
     """
     n = Pi.shape[0]
     sigma = sigma_probe.unsqueeze(0)
     z = Pi / sigma
     Dz = D * sigma
-
     R1 = Dz.mean(0)
     R2 = (Dz.T @ z) / n - eye
-
     R4 = None
     if want_quartic:
         H3 = z.pow(3) - 3.0 * z
         H2_mean = (z.square() - 1.0).mean(0)
         R4 = (Dz.T @ H3) / n - 3.0 * eye * H2_mean.unsqueeze(0)
-
     R6 = None
     if T is not None:
-        # Membre de gauche de <D_a O> = <dO/dtheta_a> avec O = c3 * (phi^3)_0,
-        # puis membre de droite : dO/dtheta_a = 3 c3 (phi^2)_a / ... deja
-        # absorbe dans c3 = 1/(sqrt(V) n3), d'ou le facteur sigma_a du
-        # blanchiment.
-        Y = T * cubic_scale
-        R6 = (Dz * Y.unsqueeze(1)).mean(0) \
-            - 3.0 * cubic_scale * sigma_probe * phi2_proj.mean(0)
+        if basis is None or phi2_proj is None or cubic_scale is None:
+            raise ValueError("R6 demande basis, la grille phi^2 et le vecteur n3.")
+        if T.shape != Pi.shape or cubic_scale.shape != (Pi.shape[1],):
+            raise ValueError("R6 : T doit avoir la forme (batch, dim), n3 (dim,).")
+        Y = T / cubic_scale.unsqueeze(0)
+        R6 = _cubic_residual_from_moments(
+            (Dz.T @ Y) / n, phi2_proj.mean(0), basis, sigma_probe, cubic_scale)
     return R1, R2, R4, R6
-
 
 def sd_loss(model, batch_size, basis, m2, lam, sigma_probe, eye, w4=0.0,
             w6=0.0, cubic_scale=None, drop_r1=False):
     """Estimateur NON BIAISE de ||R1||^2 + ||R2||^2 + w4 ||R4||^2 + w6 ||R6||^2.
-
     Deux batches independants sont croises : E[R_a . R_b] = ||R||^2
     exactement. La version naive ||R_hat||^2 sur un seul batch est biaisee
     vers le haut de tr Cov(R_hat) = N_comp * sigma^2 / B, un terme du meme
     ordre que le signal cherche et qui DERIVE avec les parametres du modele,
     donc capable de fabriquer un minimum la ou il n'y en a pas.
-
     Consequence pratique : un pas consomme 2 * batch_size tirages.
-
     drop_r1 : a n'utiliser qu'avec un echantillonneur Z2, ou E[R1] = 0 est
     une identite exacte (sonde impaire, cible paire). Le terme croise
     R1a . R1b y a une moyenne nulle et n'apporte que de la variance.
-
     Renvoie (total, loss12, loss4, loss6) : les trois derniers separement
     pour que les diagnostics puissent suivre leurs contributions.
     """
@@ -403,12 +356,12 @@ def sd_loss(model, batch_size, basis, m2, lam, sigma_probe, eye, w4=0.0,
     out = []
     for _ in range(2):
         th = model.sample(batch_size)
-        Pi, D, T, G = field_probes(th, basis, m2, lam, want_cubic=want_cubic)
+        Pi, D, T, P2x = field_probes(th, basis, m2, lam, want_cubic=want_cubic)
         out.append(sd_residuals(Pi, D, sigma_probe, eye,
                                 want_quartic=(w4 > 0.0),
-                                T=T, phi2_proj=G, cubic_scale=cubic_scale))
+                                T=T, phi2_proj=P2x, cubic_scale=cubic_scale,
+                                basis=basis))
     (R1a, R2a, R4a, R6a), (R1b, R2b, R4b, R6b) = out
-
     loss12 = (R2a * R2b).sum()
     if not drop_r1:
         loss12 = loss12 + (R1a * R1b).sum()
@@ -420,34 +373,28 @@ def sd_loss(model, batch_size, basis, m2, lam, sigma_probe, eye, w4=0.0,
         loss6 = w6 * (R6a * R6b).sum()
     return loss12 + loss4 + loss6, loss12, loss4, loss6
 
-
 # =============================================================================
 # 3. Kernelized Stein Discrepancy
 # =============================================================================
 def ksd_u_statistic(z, s, bandwidth=None, kernel="imq", c=1.0, beta=-0.5,
                     z2=False):
     """KSD^2 par U-statistique, avec moyenne Z2 analytique optionnelle.
-
         u_p(x,y) = s(x).s(y) k + s(x).grad_y k + s(y).grad_x k + div_x div_y k
         KSD^2    = sum_{i != j} u_p(z_i, z_j) / (n (n-1))
-
     z et s sont en coordonnees BLANCHIES (cf. ksd_loss). Aucun tenseur
     (n,n,d) n'est materialise : tout passe par des produits scalaires n x n,
     d'ou un cout memoire O(n^2) et non O(n^2 d).
-
     Notation : g est le scalaire tel que grad_y k = g (x-y), donc
     grad_x k = -g (x-y).
       rbf : k = exp(-r^2/2h^2),   g = k/h^2,
                                   div.div k = g (D - r^2/h^2)
       imq : k = (c^2+r^2)^beta,   g = -2 beta (c^2+r^2)^(beta-1),
                                   div.div k = g (D + 2(beta-1) r^2/(c^2+r^2))
-
     Avec z2=True, la cible doit etre paire et son score impair. On moyenne
     alors u(x,y) et u(x,-y) : c'est une Rao-Blackwellisation sur le signe
     global, qui supprime la variance due au tirage des signes. Les quatre
     combinaisons se reduisent a deux car s(-z) = -s(z). Aucune paire issue
     du meme tirage n'est incluse, ni (i,i) ni (i,-i).
-
     Le noyau doit etre FIXE pour que l'U-statistique reste non biaisee.
     L'heuristique de mediane du RBF ne l'est pas ; elle n'est conservee que
     hors mode Z2, et l'IMQ garde c et beta fixes dans tous les cas.
@@ -475,7 +422,6 @@ def ksd_u_statistic(z, s, bandwidth=None, kernel="imq", c=1.0, beta=-0.5,
             if bandwidth <= 0:
                 raise ValueError("La largeur RBF doit etre positive.")
             h2 = torch.as_tensor(bandwidth ** 2, device=z.device, dtype=z.dtype)
-
     def radial_terms(distance2):
         if kernel == "rbf":
             k = torch.exp(-distance2 / (2.0 * h2))
@@ -487,7 +433,6 @@ def ksd_u_statistic(z, s, bandwidth=None, kernel="imq", c=1.0, beta=-0.5,
             g = -2.0 * beta * u ** (beta - 1.0)
             tr = g * (D + 2.0 * (beta - 1.0) * distance2 / u)
         return k, g, tr
-
     sz = (s * z).sum(1)
     ss = s @ s.T
     sxz = s @ z.T
@@ -497,7 +442,6 @@ def ksd_u_statistic(z, s, bandwidth=None, kernel="imq", c=1.0, beta=-0.5,
     value = up[mask].sum() / (n * (n - 1))
     if not z2:
         return value
-
     # y -> -y et s(y) -> -s(y). Le signe est GLOBAL : les reflexions mode par
     # mode ne sont pas une symetrie de l'interaction phi^4 generale.
     # ||z_i + z_j||^2 remplace ||z_i - z_j||^2, d'ou r2_plus.
@@ -507,18 +451,15 @@ def ksd_u_statistic(z, s, bandwidth=None, kernel="imq", c=1.0, beta=-0.5,
     reflected_value = up_reflected[mask].sum() / (n * (n - 1))
     return 0.5 * (value + reflected_value)
 
-
 def ksd_loss(model, batch_size, basis, m2, lam, sigma_free,
              bandwidth=None, kernel="imq", c=1.0, beta=-0.5, z2=None):
     """KSD en coordonnees blanchies z = theta / sigma_free.
-
     Le blanchiment n'est pas cosmetique. Noyau isotrope a d=49, q = p
     exactement, n = 512 :
         theta brut    : KSD^2 = +0.0521 +/- 0.0304
         theta blanchi : KSD^2 = +0.0005 +/- 0.0026
     soit ~100x moins de variance. Une seule echelle ne peut pas couvrir des
     sigma_a allant de 0.22 a 1.00 : les modes IR mangent tout le budget.
-
     Transformation du score : z = A theta avec A = diag(1/sigma), donc
     grad_z log p_z = A^{-T} grad_theta log p_theta = sigma * (-D).
     Verification : pour p = N(0, diag(sigma^2)), D = theta/sigma^2 et
@@ -532,13 +473,11 @@ def ksd_loss(model, batch_size, basis, m2, lam, sigma_free,
         z2 = bool(getattr(model, 'z2_symmetry', False))
     return ksd_u_statistic(z, s, bandwidth, kernel, c, beta, z2=z2)
 
-
 # =============================================================================
 # 4. Generateurs p_beta(theta)
 # =============================================================================
 def random_global_sign(theta):
     """Un signe independant par configuration, commun a tous ses modes.
-
     La forme (batch, 1) est essentielle : c'est phi(x) -> -phi(x), la vraie
     symetrie Z2 de l'action. Un signe par mode ne serait pas une symetrie de
     l'interaction quartique.
@@ -546,31 +485,25 @@ def random_global_sign(theta):
     signs = 2 * torch.randint(0, 2, (theta.shape[0], 1), device=theta.device) - 1
     return theta * signs.to(dtype=theta.dtype)
 
-
 class DiagGauss(nn.Module):
     """Gaussienne diagonale. Sert de temoin : elle ne peut atteindre que la
     solution de Hartree, qui est solution EXACTE de R2 = 0."""
-
     def __init__(self, dim, z2=False):
         super().__init__()
         self.z2_symmetry = bool(z2)
         self.log_std = nn.Parameter(torch.zeros(dim))
-
     def sample(self, n):
         theta = torch.randn(n, self.log_std.numel(),
                             device=self.log_std.device) * self.log_std.exp()
         return random_global_sign(theta) if self.z2_symmetry else theta
 
-
 class MLPSampler(nn.Module):
     """Pousse une gaussienne a travers un MLP. PAS un flow : le moment
     matching n'a besoin ni de densite, ni de log-det, ni d'inversibilite.
-
     log_scale separe donne une voie DIRECTE vers la partie diagonale de la
     solution ; le MLP ne s'occupe alors que des correlations inter-modes et
     de la non-gaussianite. La derniere couche est initialisee a zero, donc
     le modele demarre exactement sur la gaussienne diag(exp(log_scale)).
-
     (Un RealNVP echoue ici de facon insidieuse : chaque couche de couplage ne
     transforme qu'une moitie des coordonnees, donc avec n_L couches et des
     permutations aleatoires, une dimension sur 2^n_L n'est JAMAIS transformee
@@ -578,7 +511,6 @@ class MLPSampler(nn.Module):
     on en a observe exactement une, avec sigma_appris/sigma_exact = 3.1 et un
     sigma_err_max identique a six chiffres entre deux runs.)
     """
-
     def __init__(self, dim, hidden=64, depth=2, z2=False):
         super().__init__()
         self.z2_symmetry = bool(z2)
@@ -592,7 +524,6 @@ class MLPSampler(nn.Module):
         self.log_scale = nn.Parameter(torch.zeros(dim))
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
-
     def sample(self, n):
         eps = torch.randn(n, self.log_scale.numel(), device=self.log_scale.device)
         #theta = (eps + self.net(eps)) * self.log_scale.exp()
@@ -600,13 +531,11 @@ class MLPSampler(nn.Module):
         theta = (eps * (1.0 + h[:, :self.dim]) + h[:, self.dim:]) * self.log_scale.exp()
         return random_global_sign(theta) if self.z2_symmetry else theta
 
-
 # =============================================================================
 # 5. References : Hartree (1 boucle) et HMC (verite)
 # =============================================================================
 def hartree_meff(k2, V, m2, lam, prefactor=12.0, n_iter=300):
     """Point fixe m2_eff = m2 + p lam G(m2_eff), G = (1/V) sum_a 1/(k_a^2+m2_eff).
-
     Le prefacteur 12 correspond a l'action en lam phi^4 (et non lam phi^4/4).
     Rappel : la gaussienne de covariance 1/(k^2+m2_eff) est solution EXACTE
     de l'identite SD du second moment. C'est la raison d'etre de R6.
@@ -622,7 +551,6 @@ def hartree_meff(k2, V, m2, lam, prefactor=12.0, n_iter=300):
         meff = new
     return meff, False
 
-
 def hmc_reference(basis, m2, lam, n_steps, n_therm=3000, dt=0.06, n_lf=20,
                   device="cpu", n_blocks=50):
     """Chaine HMC sur theta avec l'action exacte : la VERITE contre laquelle
@@ -631,13 +559,11 @@ def hmc_reference(basis, m2, lam, n_steps, n_therm=3000, dt=0.06, n_lf=20,
     dim = basis.dim
     V = basis.L ** basis.space_dim
     th = torch.randn(1, dim, device=device) * 0.3
-
     def grad_S(t):
         t = t.detach().requires_grad_(True)
         S = compute_action(t, basis, m2, lam).sum()
         g, = torch.autograd.grad(S, t)
         return g
-
     def step(t):
         p = torch.randn_like(t)
         H0 = compute_action(t, basis, m2, lam).squeeze() + 0.5 * (p ** 2).sum()
@@ -652,7 +578,6 @@ def hmc_reference(basis, m2, lam, n_steps, n_therm=3000, dt=0.06, n_lf=20,
         if torch.rand(1).item() < math.exp(min(0.0, float(H0 - H1))):
             return tn, 1
         return t, 0
-
     for _ in tqdm(range(n_therm), desc="HMC therm", leave=False):
         th, _ = step(th)
     rec, acc = [], 0
@@ -660,23 +585,33 @@ def hmc_reference(basis, m2, lam, n_steps, n_therm=3000, dt=0.06, n_lf=20,
         th, a = step(th)
         acc += a
         m = float(th[0, 0]) / math.sqrt(V)
-        rec.append((m * m, m ** 4))
+        # phi sur la grille : le cumulant LOCAL moyenne sur les n_pad^d
+        # points, d'ou une resolution ~13x meilleure que le mode zero seul.
+        with torch.no_grad():
+            phi, _ = theta_to_phi_grid(th, basis)
+        phi = phi.reshape(-1)
+        rec.append((m * m, m ** 4,
+                    float((phi ** 2).mean()), float((phi ** 4).mean())))
     rec = np.array(rec)
-
     def blk(x):
         b = np.array_split(x, n_blocks)
         mu = np.array([bi.mean() for bi in b])
         return mu.mean(), mu.std(ddof=1) / math.sqrt(n_blocks)
-
     m2m, e2 = blk(rec[:, 0])
     m4m, e4 = blk(rec[:, 1])
+    p2m, ep2 = blk(rec[:, 2])
+    p4m, ep4 = blk(rec[:, 3])
+    U4loc = 1.0 - p4m / (3.0 * p2m ** 2)
+    eU4loc = math.sqrt((ep4 / (3 * p2m ** 2)) ** 2
+                       + (2 * p4m * ep2 / (3 * p2m ** 3)) ** 2)
     chi2, echi = V * m2m, V * e2
     U4 = 1.0 - m4m / (3.0 * m2m ** 2)
     eU = math.sqrt((e4 / (3 * m2m ** 2)) ** 2
                    + (2 * m4m * e2 / (3 * m2m ** 3)) ** 2)
     return {'chi2': chi2, 'chi2_err': echi, 'U4': U4, 'U4_err': eU,
+            'U4loc': U4loc, 'U4loc_err': eU4loc,
+            'phi2': p2m, 'phi2_err': ep2,
             'acceptance': acc / n_steps}
-
 
 # =============================================================================
 # 6. Diagnostics a haute statistique
@@ -686,12 +621,10 @@ def diagnostics(model, basis, m2, lam, w_sqrt, eye, sigma_free,
                 sigma_ref=None, ksd_batch=0, bandwidth=None, kernel="imq",
                 c=1.0, beta=-0.5, z2=None, cubic_scale=None):
     """Observables et residus sur n_samples tirages, par blocs.
-
     Aucun graphe autograd n'est conserve (create_graph=False), donc pas de
     pic de RAM meme a 500k echantillons. Les residus sont accumules sous
     forme de sommes brutes puis combines a la fin : c'est algebriquement
     identique a sd_residuals, sur un seul echantillon.
-
     ATTENTION : les normes ||R||^2 renvoyees ici sont calculees sur UN seul
     echantillon et sont donc biaisees vers le haut de N_comp sigma^2 / n. A
     n = 5e5 et N_comp = 2401 pour R4, ce biais est de l'ordre de 0.04 : ces
@@ -703,25 +636,38 @@ def diagnostics(model, basis, m2, lam, w_sqrt, eye, sigma_free,
     dim = basis.dim
     dev = sigma_probe.device
     want_cubic = cubic_scale is not None
+    ng_tot = (4 * basis.n_modes + 1) ** basis.space_dim
     accDz = torch.zeros(dim, device=dev)
     accDzz = torch.zeros(dim, dim, device=dev)
     accDzH3 = torch.zeros(dim, dim, device=dev)
     accZ2 = torch.zeros(dim, device=dev)
     accPi2 = torch.zeros(dim, device=dev)
-    accDzY = torch.zeros(dim, device=dev)
-    accPhi2 = torch.zeros(dim, device=dev)
+    accDzY = torch.zeros(dim, dim, device=dev) if want_cubic else None
+    accPhi2 = torch.zeros(ng_tot, device=dev) if want_cubic else None
     sm2 = sm4 = sabs = 0.0
+    sp2 = [torch.zeros(ng_tot, device=dev), torch.zeros(ng_tot, device=dev)]
+    sp4 = [torch.zeros(ng_tot, device=dev), torch.zeros(ng_tot, device=dev)]
+    n_half = [0, 0]
+    blk_idx = 0
     n_done = 0
     while n_done < n_samples:
         nb = min(batch_size, n_samples - n_done)
         with torch.no_grad():
             th = model.sample(nb)
-        # requires_grad indispensable des que la grille intervient : D et la
-        # projection (phi^2)_a passent tous deux par autograd.
+        # requires_grad permet de calculer D=dS/dtheta. Les sondes cubiques
+        # utilisent ensuite une projection explicite sur la grille.
         th = th.detach().requires_grad_(lam != 0.0 or want_cubic)
-        Pi, D, T, G = field_probes(th, basis, m2, lam, want_cubic=want_cubic,
-                                   create_graph=False)
+        Pi, D, T, P2x = field_probes(th, basis, m2, lam, want_cubic=want_cubic,
+                                     create_graph=False)
         Pi, D = Pi.detach(), D.detach()
+        with torch.no_grad():
+            g_grid, _ = theta_to_phi_grid(Pi, basis)
+            g_grid = g_grid.reshape(g_grid.shape[0], -1)
+            h = blk_idx % 2
+            sp2[h] += (g_grid ** 2).sum(0)
+            sp4[h] += (g_grid ** 4).sum(0)
+            n_half[h] += g_grid.shape[0]
+        blk_idx += 1
         sigma = sigma_probe.unsqueeze(0)
         z = Pi / sigma
         Dz = D * sigma
@@ -732,9 +678,9 @@ def diagnostics(model, basis, m2, lam, w_sqrt, eye, sigma_free,
         accZ2 += z.square().sum(0)
         accPi2 += Pi.square().sum(0)
         if want_cubic:
-            Y = (T.detach() * cubic_scale)
-            accDzY += (Dz * Y.unsqueeze(1)).sum(0)
-            accPhi2 += G.detach().sum(0)
+            Y = T.detach() / cubic_scale.unsqueeze(0)
+            accDzY += Dz.T @ Y
+            accPhi2 += P2x.detach().sum(0)
         m = Pi[:, 0]                      # mode constant : mbar = theta_0/sqrt(V)
         sm2 += float((m ** 2).sum())
         sm4 += float((m ** 4).sum())
@@ -748,6 +694,13 @@ def diagnostics(model, basis, m2, lam, w_sqrt, eye, sigma_free,
     R4 = accDzH3 / n - 3.0 * eye * H2_mean.unsqueeze(0)
     m2m, m4m = sm2 / n, sm4 / n
     chi2 = m2m                            # chi2 = V <mbar^2> = <theta_0^2>
+    def _u4loc(s2, s4, nh):
+        p2x, p4x = s2 / nh, s4 / nh
+        # Normalisation POINT PAR POINT avant de moyenner. La version naive
+        # 1 - <phi^4>_x/(3<phi^2>_x^2) est biaisee vers le bas par Jensen des
+        # que <phi^2(x)> depend de x : mesure sur un champ gaussien non
+        # invariant par translation, elle donne -0.048 au lieu de 0.
+        return float(1.0 - (p4x / (3.0 * p2x.clamp_min(1e-30) ** 2)).mean()), p2x
     out = {
         # Noms historiques conserves pour ne pas casser l'analyse des JSON.
         'train_residual': float(R1.square().sum() + R2.square().sum()),
@@ -759,8 +712,22 @@ def diagnostics(model, basis, m2, lam, w_sqrt, eye, sigma_free,
         'binder_err': math.sqrt(96.0) / 3.0 / math.sqrt(n),
         'phi2_density': float(accPi2.sum()) / n / V,
     }
+    if n_half[0] > 0 and n_half[1] > 0:
+        u0, _ = _u4loc(sp2[0], sp4[0], n_half[0])
+        u1, _ = _u4loc(sp2[1], sp4[1], n_half[1])
+        uT, p2x = _u4loc(sp2[0] + sp2[1], sp4[0] + sp4[1], n)
+        out['U4_local'] = uT
+        # Une seule realisation : l'erreur fluctue elle-meme d'un facteur ~2.
+        # Passer a quatre blocs si le chiffre doit etre cite.
+        out['U4_local_err'] = 0.5 * abs(u0 - u1)
+        out['phi2_local'] = float(p2x.mean())
+        # Invariance par translation. Si ce nombre n'est pas petit, la version
+        # naive serait biaisee ET le modele brise une symetrie qu'aucune des
+        # sondes R2, R4, R6 ne contraint.
+        out['phi2_x_spread'] = float(p2x.std() / p2x.mean().clamp_min(1e-30))
     if want_cubic:
-        R6 = accDzY / n - 3.0 * cubic_scale * sigma_probe * (accPhi2 / n)
+        R6 = _cubic_residual_from_moments(
+            accDzY / n, accPhi2 / n, basis, sigma_probe, cubic_scale)
         out['val_residual_cubic'] = float(R6.square().sum())
         out['r6_absmax'] = float(R6.abs().max())
     if chi2_hartree is not None:
@@ -785,24 +752,19 @@ def diagnostics(model, basis, m2, lam, w_sqrt, eye, sigma_free,
     model.train()
     return out
 
-
 # =============================================================================
 # 7. Signal et bruit du gradient a parametres fixes
 # =============================================================================
 def summarize_gradient_replicates(gradients, losses):
     """Statistiques de K gradients independants d'un MEME modele.
-
     G est de forme (K, n_parametres). Pour gbar = mean(G) :
-
         noise_sq  = sum ||g_i - gbar||^2 / (K-1)        estime tr Cov(g_batch)
         signal_sq = ||gbar||^2 - noise_sq / K
                   = sum_{i != j} g_i . g_j / (K (K-1))
-
     La seconde forme montre pourquoi signal_sq est NON BIAISE : c'est encore
     un estimateur croise. ||gbar||^2 seul surestime le signal a K fini.
     signal_sq peut etre negatif ; on conserve sa valeur et on ne conclut pas
     a g = 0.
-
     Le SNR renvoye concerne UN batch, avant clipping et avant la
     transformation par Adam. Le SNR du pas reel vaut snr * sqrt(accum).
     """
@@ -818,7 +780,6 @@ def summarize_gradient_replicates(gradients, losses):
     noise_sq = float(np.square(centered).sum() / (k - 1))
     mean_sq = float(mean @ mean)
     signal_sq = mean_sq - noise_sq / k
-
     # Jackknife leave-one-batch-out : les K(K-1) produits scalaires ne sont
     # PAS independants, une erreur naive les traiterait comme tels.
     gram = G @ G.T
@@ -848,15 +809,12 @@ def summarize_gradient_replicates(gradients, losses):
         'loss_se': float(losses.std(ddof=1) / math.sqrt(k)),
     }
 
-
 def gradient_noise_diagnostic(model, loss_fn, n_batches=32, seed=123456):
     """Evalue loss_fn() n_batches fois sans rien modifier.
-
     Poids, champs .grad, buffers et etat du generateur aleatoire sont tous
     restaures. loss_fn doit tirer de NOUVEAUX batches a chaque appel et
     renvoyer un scalaire differentiable. Un seul graphe autograd vit a la
     fois ; les gradients sont copies sur CPU en float64 pour les statistiques.
-
     Ne pas entourer cet appel de torch.inference_mode().
     """
     if n_batches < 4:
@@ -898,7 +856,6 @@ def gradient_noise_diagnostic(model, loss_fn, n_batches=32, seed=123456):
             module.training = mode
     return summarize_gradient_replicates(np.stack(samples), losses)
 
-
 # =============================================================================
 # 8. Main
 # =============================================================================
@@ -926,14 +883,13 @@ def main():
                    help="Poids de ||R4||^2 (sonde H3 blanchie, mono-mode). "
                         "Apres blanchiment, commencer par --w4 1.")
     p.add_argument("--w6", type=float, default=0.0,
-                   help="Poids de ||R6||^2 (sonde cubique O=(phi^3)_0). "
-                        "C'est le deuxieme niveau de la hierarchie SD, celui "
-                        "que Hartree ne peut PAS satisfaire : a --w4 0 --w6 0 "
-                        "la perte se reduit a R1,R2 dont Hartree est solution "
-                        "exacte, et le run ne peut rien trouver d'autre.")
+                   help="Poids de la somme des carres de R6_ab, avec "
+                        "T_b=int e_b phi^3 pour TOUS les modes b. "
+                        "R6 contient dim*dim composantes ; le poids n'a "
+                        "plus l'echelle de l'ancienne sonde mono-mode.")
     p.add_argument("--cubic_norm_samples", type=int, default=65536,
                    help="Tirages pour estimer, une seule fois, l'echelle de "
-                        "normalisation de la sonde cubique.")
+                        "normalisation n3_b de chaque sonde cubique.")
     p.add_argument("--sd_drop_r1", action="store_true",
                    help="Retire R1 de la perte SD. Demande --z2 : E[R1]=0 y "
                         "est exact (sonde impaire, cible paire), donc le terme "
@@ -1002,7 +958,6 @@ def main():
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
-
     # --- validations -------------------------------------------------------
     if not (-1.0 < a.imq_beta < 0.0):
         raise SystemExit("--imq_beta doit etre dans (-1, 0).")
@@ -1040,7 +995,6 @@ def main():
                                        and a.grad_diag_batches >= 4):
         raise SystemExit("--grad_diag_compare_z2 demande --z2 --loss ksd "
                          "et --grad_diag_batches>=4.")
-
     if a.threads > 0:
         for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS",
                     "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -1050,13 +1004,11 @@ def main():
             torch.set_num_interop_threads(a.threads)
         except RuntimeError:
             pass
-
     dev = ("cuda:0" if torch.cuda.is_available() else "cpu") \
         if a.device == "auto" else a.device
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
     os.makedirs(a.outdir, exist_ok=True)
-
     basis = FourierBasis(a.n_modes, a.L, a.space_dim).to(dev)
     w = basis.k2_vec + a.m2
     dim = w.numel()
@@ -1064,7 +1016,6 @@ def main():
     w_sqrt = torch.sqrt(w)
     sigma_free = 1.0 / w_sqrt        # blanchiment KSD (theorie libre, gratuit)
     V = a.L ** a.space_dim
-
     print(f"Device: {dev}, threads intra-op: {torch.get_num_threads()}")
     print(f"{a.space_dim}D phi^4, m2={a.m2}, lam={a.lam}, n_modes={a.n_modes}, "
           f"dim={dim}, n_pad={4*a.n_modes+1}")
@@ -1076,7 +1027,6 @@ def main():
         draws = a.accum * a.batch_size * (2 if a.loss in ("sd", "both") else 1)
         print(f"Accumulation : {a.accum} sous-batches de {a.batch_size} "
               f"-> {draws} tirages par pas, memoire d'un sous-batch.")
-
     # --- references --------------------------------------------------------
     chi2_hartree, sigma_ref = None, None
     if a.lam == 0.0:
@@ -1093,7 +1043,6 @@ def main():
         else:
             print("Pas de point fixe Hartree positif (phase brisee ?) : "
                   "comparer chi2 et U4 a un run HMC.")
-
     # Echelle fixe des sondes SD. Hartree n'est ici qu'un preconditionneur :
     # la cible et les identites SD restent celles de l'action exacte.
     if sigma_ref is not None:
@@ -1105,24 +1054,24 @@ def main():
     if (not torch.isfinite(sigma_probe).all()) or (sigma_probe <= 0.0).any():
         raise SystemExit("sigma_probe non positive ou non finie.")
     print(f"Sondes SD blanchies avec : {probe_source}.")
-
     # --- normalisation de la sonde cubique --------------------------------
     cubic_scale = None
     if a.w6 > 0.0:
-        cubic_scale, n3 = cubic_probe_scale(
+        cubic_scale = cubic_probe_scale(
             basis, sigma_probe, a.m2, a.lam,
             n_samples=a.cubic_norm_samples, device=dev, seed=a.seed + 777)
-        print(f"Sonde cubique O=(phi^3)_0 active, poids w6={a.w6}.")
-        print(f"  Normalisation fixe : n3=std((phi^3)_0)_ref={n3:.6g}, "
-              f"c3={cubic_scale:.6g}")
-        print("  R6_a = <Dz_a Y> - 3 c3 sigma_a <(phi^2)_a>, Y = c3 * int phi^3.")
-        print("  Deuxieme niveau de la hierarchie SD : Hartree le viole par "
-              "construction.")
+        print(f"Sondes cubiques T_b=int e_b phi^3 actives pour les {dim} modes, "
+              f"poids w6={a.w6}.")
+        print(f"  R6 : matrice {dim}x{dim}, soit {dim * dim} composantes.")
+        print(f"  Normalisation fixe n3_b=std(T_b)_ref : "
+              f"min={cubic_scale.min().item():.6g}, "
+              f"max={cubic_scale.max().item():.6g}, "
+              f"mode 0={cubic_scale[0].item():.6g}.")
+        print("  R6_ab = <Dz_a T_b/n3_b> - 3 sigma_a <int e_a e_b phi^2>/n3_b.")
     if a.loss in ("sd", "both") and a.w4 == 0.0 and a.w6 == 0.0:
         print("ATTENTION : --w4 0 et --w6 0. La perte se reduit a R1,R2, dont "
               "la gaussienne de Hartree est solution exacte. Ce run ne peut "
               "pas trouver autre chose que Hartree.")
-
     if a.z2:
         print("Z2 active : un signe global independant par configuration.")
         if a.loss in ('ksd', 'both'):
@@ -1135,7 +1084,6 @@ def main():
         # au batch, ni dependance aux signes ou aux parametres du modele.
         a.ksd_bandwidth = float(torch.sqrt((sigma_probe / sigma_free).square().sum()))
         print(f"  Largeur RBF fixe de reference : h={a.ksd_bandwidth:.6g}")
-
     hmc = None
     if a.hmc_ref > 0:
         print(f"\nReference HMC ({a.hmc_ref} pas)...")
@@ -1147,7 +1095,6 @@ def main():
             print(f"  ecart HMC/Hartree = "
                   f"{100*(hmc['chi2']-chi2_hartree)/chi2_hartree:+.2f} %  "
                   f"<- c'est CA que le modele doit reproduire")
-
     # --- modele ------------------------------------------------------------
     model = (DiagGauss(dim, z2=a.z2) if a.model == "diag_gauss"
              else MLPSampler(dim, a.hidden_dim, a.depth, z2=a.z2)).to(dev)
@@ -1166,12 +1113,9 @@ def main():
             else:
                 model.log_scale.copy_(sigma_ref.log())
         print("Echelle diagonale initialisee avec la covariance de Hartree.")
-
     params_trainable = [q for q in model.parameters() if q.requires_grad]
-
     def total_loss(batch_size=None, ksd_z2=None):
         """Renvoie (total, kval, loss12, loss4, loss6).
-
         kval est la valeur numerique de la KSD quand elle est presente, pour
         le journal ; les trois derniers sont les termes SD, differentiables,
         utilises par le suivi de gradient.
@@ -1191,7 +1135,6 @@ def main():
             model, bs, basis, a.m2, a.lam, sigma_probe, eye,
             a.w4, a.w6, cubic_scale, drop_r1=a.sd_drop_r1)
         return sd_total + a.ksd_weight * k, float(k.detach().item()), l12, l4, l6
-
     opt = torch.optim.Adam(model.parameters(), lr=a.lr)
     if a.lr_schedule == "cosine":
         sched = torch.optim.lr_scheduler.LambdaLR(
@@ -1199,7 +1142,6 @@ def main():
     else:
         sched = torch.optim.lr_scheduler.LambdaLR(
             opt, lambda e: min(1.0, (e + 1) / max(a.warmup, 1)))
-
     def diag(n_samples):
         return diagnostics(model, basis, a.m2, a.lam, w_sqrt, eye, sigma_free,
                            sigma_probe, n_samples, a.batch_size,
@@ -1208,19 +1150,16 @@ def main():
                            bandwidth=a.ksd_bandwidth, kernel=a.ksd_kernel,
                            c=a.imq_c, beta=a.imq_beta, z2=a.z2,
                            cubic_scale=cubic_scale)
-
     hist = {
         'loss': [], 'loss12': [], 'loss4_weighted': [], 'loss6_weighted': [],
         'total_grad_norm': [], 'r4_grad_norm_weighted': [],
         'diag': [], 'gradient_diagnostics': [], 'gradient_comparisons': [],
     }
-
     if a.grad_diag_batches:
         initial_params = torch.cat([
             q.detach().reshape(-1).to(device='cpu', dtype=torch.float64)
             for q in params_trainable
         ]).clone()
-
     def save_checkpoint():
         # Les cles du state_dict restent compatibles avec les anciens .pt ;
         # les options (z2, w4, w6, ...) sont sauvegardees a cote, car le .pt
@@ -1232,7 +1171,6 @@ def main():
         with open(config_path + '.tmp', 'w', encoding='utf-8') as handle:
             json.dump(vars(a), handle, indent=2, allow_nan=False)
         os.replace(config_path + '.tmp', config_path)
-
     def run_gradient_diagnostics(epoch):
         if not a.grad_diag_batches:
             return
@@ -1312,19 +1250,16 @@ def main():
                       handle, indent=2, allow_nan=False)
         os.replace(gradient_path + '.tmp', gradient_path)
         save_checkpoint()
-
     run_gradient_diagnostics(0)
     total_grad_count = total_clip_count = 0
     total_grad_norm_sum = total_grad_norm_max = 0.0
     r4_grad_count = r4_above_clip_count = 0
     r4_grad_norm_sum = r4_grad_norm_max = 0.0
-
     # ----------------------------------------------------------------------
     # Boucle d'entrainement
     # ----------------------------------------------------------------------
     for epoch in (pbar := tqdm(range(a.n_epochs), desc="MM", unit="ep")):
         opt.zero_grad(set_to_none=True)
-
         # Accumulation : chaque sous-batch construit son graphe, l'utilise, et
         # le libere par son propre backward. La memoire de pointe est celle de
         # UN sous-batch quel que soit accum. Les pertes journalisees sont les
@@ -1335,14 +1270,12 @@ def main():
         loss12_val = loss4_val = loss6_val = None
         r4_accum = None
         diverged = False
-
         for _ in range(a.accum):
             loss, _kval, l12, l4, l6 = total_loss()
             if not torch.isfinite(loss):
                 print(f"\n[{epoch+1}] loss non finie, arret.")
                 diverged = True
                 break
-
             # Norme du gradient du seul terme w4*||R4||^2, accumulee comme le
             # gradient total. Mesuree AVANT le backward global et n'ecrit rien
             # dans les champs .grad. (Le terme w6 n'est pas suivi separement.)
@@ -1354,9 +1287,7 @@ def main():
                 for buffer4, grad4 in zip(r4_accum, grads4):
                     if grad4 is not None:
                         buffer4.add_(grad4.detach())
-
             (loss / a.accum).backward()
-
             loss_val += float(loss.detach().item()) / a.accum
             if l12 is not None:
                 loss12_val = (loss12_val or 0.0) + float(l12.detach().item()) / a.accum
@@ -1365,10 +1296,8 @@ def main():
             if l6 is not None:
                 loss6_val = (loss6_val or 0.0) + float(l6.detach().item()) / a.accum
             del loss, l12, l4, l6
-
         if diverged:
             break
-
         r4_grad_norm = None
         if r4_accum is not None:
             r4_grad_norm = float(torch.sqrt(
@@ -1379,7 +1308,6 @@ def main():
             if r4_grad_norm > a.grad_clip:
                 r4_above_clip_count += 1
             del r4_accum
-
         # clip_grad_norm_ renvoie la norme AVANT clipping, sur le gradient
         # DEJA moyenne sur les sous-batches : sa partie bruit est donc divisee
         # par sqrt(accum), et le seuil devient d'autant plus inatteignable.
@@ -1390,7 +1318,6 @@ def main():
         total_grad_norm_max = max(total_grad_norm_max, total_grad_norm)
         if total_grad_norm > a.grad_clip:
             total_clip_count += 1
-
         opt.step()
         sched.step()
         hist['loss'].append(loss_val)
@@ -1399,7 +1326,6 @@ def main():
         hist['loss6_weighted'].append(loss6_val)
         hist['total_grad_norm'].append(total_grad_norm)
         hist['r4_grad_norm_weighted'].append(r4_grad_norm)
-
         if (epoch + 1) % a.print_every == 0 or epoch == 0:
             dg = diag(20000)
             hist['diag'].append((epoch + 1, dg))
@@ -1431,12 +1357,10 @@ def main():
         if a.grad_diag_batches and a.grad_diag_every \
                 and (epoch + 1) % a.grad_diag_every == 0:
             run_gradient_diagnostics(epoch + 1)
-
     if a.grad_diag_batches \
             and hist['gradient_diagnostics'][-1]['epoch'] != len(hist['loss']):
         run_gradient_diagnostics(len(hist['loss']))
     save_checkpoint()
-
     gradient_stats = {
         'clip_threshold': a.grad_clip, 'accum': a.accum,
         'total_steps': total_grad_count,
@@ -1456,7 +1380,6 @@ def main():
                                        if r4_grad_count else None),
         'r4_grad_norm_max_weighted': (r4_grad_norm_max if r4_grad_count else None),
     }
-
     print("\nStatistiques de gradient :")
     if total_grad_count:
         print(f"  total : {total_clip_count}/{total_grad_count} steps clippes "
@@ -1465,7 +1388,6 @@ def main():
         print(f"  R4 seul : {r4_above_clip_count}/{r4_grad_count} gradients "
               f"au-dessus du seuil "
               f"({100.0 * r4_above_clip_count / r4_grad_count:.2f} %)")
-
     print("\nValidation finale...")
     df = diag(a.n_val_samples)
     print("=" * 66)
@@ -1491,18 +1413,29 @@ def main():
             print(f"    Hartree donne {chi2_hartree:.5f}. Un ecart persistant a")
             print("    HMC ne distingue pas a lui seul bruit, optimisation "
                   "et limitation des sondes.")
+        if 'U4loc' in hmc and 'U4_local' in df:
+            dm, dh = df['U4_local'], hmc['U4loc']
+            s = math.sqrt(df.get('U4_local_err', 0.0) ** 2
+                          + hmc['U4loc_err'] ** 2)
+            ns = abs(dm - dh) / s if s > 0 else float('nan')
+            print(f"    U4loc: modele {dm:+.5f}  HMC {dh:+.5f} "
+                  f"+/- {hmc['U4loc_err']:.5f}   ({ns:.1f} sigma)")
+            print("           (zero pour toute gaussienne, donc pour Hartree)")
     else:
         print("\n  Un chi2 proche de Hartree ne prouve pas la gaussianite.")
         print("  Comparer chi2, U4 et les residus a une reference HMC.")
         if (a.space_dim, a.L, a.n_modes, a.m2, a.lam) == (2, 6.0, 3, 1.0, 0.5):
             print("  Reference HMC historique pour ces parametres : chi2=0.50053.")
-
     res = {
         'config': vars(a), 'dim': dim,
         'sampler_symmetry': 'global_z2' if a.z2 else 'unconstrained',
         'ksd_estimator': 'z2_pair_average' if a.z2 else 'standard_u_statistic',
         'probe_whitening': probe_source,
-        'cubic_probe_scale': cubic_scale,
+        'cubic_probe_scale': (cubic_scale.detach().cpu().tolist()
+                              if cubic_scale is not None else None),
+        'cubic_probe_kind': 'all_fourier_modes' if cubic_scale is not None else None,
+        'cubic_probe_scale_convention': ('std_T_b_denominator'
+                                         if cubic_scale is not None else None),
         'final': df, 'gradient_stats': gradient_stats,
         'hartree_chi2': chi2_hartree, 'hmc': hmc, 'history': hist,
     }
@@ -1513,7 +1446,6 @@ def main():
     with open(jp, 'w') as f:
         json.dump(res, f, indent=2)
     print(f"\nResultats -> {jp}")
-
 
 if __name__ == "__main__":
     main()
