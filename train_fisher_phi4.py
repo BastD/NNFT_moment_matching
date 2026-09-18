@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Alternating Fisher--Stein training for the existing Fourier phi^4 sampler.
+
+Keep this file beside fisher_critic.py, calibrate_fisher_hartree.py and your
+moment_matching_phi4.py. The existing files are imported, not modified.
+
+Start from the calibrated critic and a Hartree-initialized generator:
+
+  python train_fisher_phi4.py --source moment_matching_phi4.py \
+      --critic_init out_fisher_hartree/critic_best.pt --lam 0.5 \
+      --batch_size 4096 --n_critic 5 --n_steps 5000 \
+      --lr_gen 1e-4 --lr_critic 1e-3 --outdir out_fisher_alternating
+
+Resume a complete joint checkpoint (n_steps is a TOTAL number of generator
+updates, not an additional number; 0 evaluates the checkpoint only):
+
+  python train_fisher_phi4.py --resume out_fisher_alternating/training_latest.pt \
+      --n_steps 10000 --outdir out_fisher_alternating
+
+Resume restores physics, training hyperparameters, both Adam states and RNG.
+Keep the same source implementation. Evaluation settings can be changed.
+Explicit conflicting training flags on --resume are rejected.
+
+Objective, in FIXED coordinates z=theta/sigma_H:
+    J = E_q[div f(z) + s_p(z).f(z) - gamma ||f(z)||^2]
+    s_p(z) = -grad_z S(sigma_H*z).
+Each outer step maximizes J in the critic n_critic times, then minimizes J
+in the generator once, using independent fresh batches. The generator step
+differentiates through the score, the critic and its divergence, INCLUDING
+the penalty. Freezing critic weights does not freeze its input derivatives.
+
+The generator is the source's MLPSampler, with its exact global Z2 sampling.
+It starts at Hartree; sigma_H used by the objective NEVER adapts afterwards.
+Without --critic_init, a 3000-step critic-only warmup is run by default.
+Loaded critic weights start with a fresh Adam optimizer; joint resume restores
+the optimizers. --accum_gen/--accum_critic average independent microbatches
+before ONE update, and clipping is applied AFTER accumulation.
+
+Diagnostics are independent of training and do not consume its RNG stream.
+They report the CURRENT critic objective, NOT the maximized Fisher divergence.
+A small/negative J can mean an under-trained critic. The Hartree oracle and
+its fraction_optimum are deliberately NOT evaluated on a changing generator.
+chi2, mode Binder, and pointwise-normalized U4_local use the original physical
+conventions. Errors use a balanced-block jackknife over independent complete
+configurations (not over spatial sites), conditional on the trained model.
+
+At the end, --audit_steps 500 trains a COPY of the critic with the generator
+fixed, and evaluates it independently before/after. This does not alter the
+trained pair. Set --audit_steps 0 to omit this additional diagnostic.
+
+Outputs:
+  fisher_training_results.json : training history and validation/test results
+  training_latest.pt           : authoritative joint, resumable checkpoint
+  model_latest.pt              : generator state_dict, as in the original code
+  model_latest_config.json     : generator/physics settings
+  critic_latest.pt             : loadable by load_critic_checkpoint
+  critic_audit.pt              : final diagnostic critic copy, if requested
+
+Only COMPLETE updates are checkpointed, atomically. On interruption, resume
+the last saved checkpoint (at most save_every outer steps can be lost).
+There is no automatic 'best generator' selection by J: critics change and a
+small J alone is not a valid generator-selection criterion. No HMC samples or
+reference observables enter the training objective.
+"""
+
+import argparse
+from contextlib import contextmanager
+import copy
+import hashlib
+import math
+from pathlib import Path
+import sys
+import time
+
+import torch
+
+from fisher_critic import (FisherCritic, fisher_objective, frozen_critic,
+                           load_critic_checkpoint)
+from calibrate_fisher_hartree import (HartreeReference, RunningMoments,
+                                     load_source, write_json)
+
+
+TRAINING_KEYS = (
+    'space_dim', 'n_modes', 'L', 'm2', 'lam', 'hidden', 'depth', 'batch_size',
+    'n_critic', 'lr_gen', 'lr_critic', 'penalty', 'accum_gen', 'accum_critic',
+    'grad_clip_gen', 'grad_clip_critic', 'seed', 'critic_warmup_steps',
+    'critic_hidden', 'critic_activation')
+
+
+@contextmanager
+def diagnostic_rng(seed):
+    """The source sampler uses torch's global RNG; isolate diagnostic draws."""
+    devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        yield
+
+
+def capture_rng():
+    return dict(cpu=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [])
+
+
+def restore_rng(state):
+    torch.set_rng_state(state['cpu'].cpu())
+    if state['cuda'] and torch.cuda.is_available():
+        if len(state['cuda']) != torch.cuda.device_count():
+            raise ValueError('GPU count differs from checkpoint; exact RNG resume is unavailable.')
+        torch.cuda.set_rng_state_all([s.cpu() for s in state['cuda']])
+
+
+def critic_step(model, critic, physics, optimizer, batch_size, penalty,
+                accum=1, grad_clip=10.):
+    """One critic ascent update. No generator graph is built."""
+    optimizer.zero_grad(set_to_none=True)
+    values = []
+    for _ in range(accum):
+        with torch.no_grad():
+            z = model.sample(batch_size) / physics.sigma
+        score = physics.score(z, create_graph=False)
+        out = fisher_objective(critic, z, score, penalty)
+        if not torch.isfinite(out['objective']):
+            raise FloatingPointError('Non-finite critic objective')
+        (-out['objective'] / accum).backward()
+        values.append((float(out['objective'].detach()), float(out['stein'].detach())))
+    norm = float(torch.nn.utils.clip_grad_norm_(
+        critic.parameters(), grad_clip, error_if_nonfinite=True))
+    optimizer.step()
+    return dict(J=sum(v[0] for v in values) / accum,
+                Stein=sum(v[1] for v in values) / accum,
+                grad_norm=norm, clipped=norm > grad_clip)
+
+
+def generator_step(model, critic, physics, optimizer, batch_size, penalty,
+                   accum=1, grad_clip=10.):
+    """One generator descent update, including Hessian-of-action terms."""
+    optimizer.zero_grad(set_to_none=True)
+    values = []
+    with frozen_critic(critic):
+        for _ in range(accum):
+            # These tensors MUST NOT be detached: the target score must retain
+            # its input derivatives as well as the critic/divergence/penalty.
+            z = model.sample(batch_size) / physics.sigma
+            score = physics.score(z, create_graph=True)
+            out = fisher_objective(critic, z, score, penalty, create_graph=True)
+            if not torch.isfinite(out['objective']):
+                raise FloatingPointError('Non-finite generator objective')
+            (out['objective'] / accum).backward()
+            values.append((float(out['objective'].detach()), float(out['stein'].detach())))
+    norm = float(torch.nn.utils.clip_grad_norm_(
+        model.parameters(), grad_clip, error_if_nonfinite=True))
+    optimizer.step()
+    return dict(J=sum(v[0] for v in values) / accum,
+                Stein=sum(v[1] for v in values) / accum,
+                grad_norm=norm, clipped=norm > grad_clip)
+
+
+def observables_from_sums(sums, n, ng, volume):
+    mu = sums / n
+    m2, m4, absm = mu[:3]
+    p2, p4 = mu[3:3 + ng], mu[3 + ng:]
+    if m2 <= 1e-25 or (p2 <= 1e-25).any():
+        raise FloatingPointError('Degenerate generated variance: Binder ratios undefined.')
+    return torch.stack((m2, 1. - m4 / (3. * m2.square()),
+                        (1. - p4 / (3. * p2.square())).mean(),
+                        absm / math.sqrt(volume), p2.mean(),
+                        p2.std(unbiased=False) / p2.mean()))
+
+
+def block_jackknife(blocks, counts, ng, volume):
+    """Weighted delete-group pseudovalues; balanced groups differ by <=1 draw.
+
+    Spatial correlations are retained inside each block. Point estimates
+    use all samples; the jackknife estimates errors, not a bias correction.
+    """
+    total = blocks.sum(0)
+    n = int(counts.sum())
+    full = observables_from_sums(total, n, ng, volume)
+    pseudovalues = []
+    for block, count in zip(blocks, counts):
+        ni = int(count)
+        loo = observables_from_sums(total - block, n - ni, ng, volume)
+        pseudovalues.append((n * full - (n - ni) * loo) / ni)
+    pseudo = torch.stack(pseudovalues)
+    weights = counts.double() / n
+    center = (weights[:, None] * pseudo).sum(0)
+    variance = (weights[:, None] * (pseudo - center).square()).sum(0) / (len(counts) - 1)
+    names = ('chi2', 'binder_mode0', 'U4_local', 'abs_m', 'phi2_density', 'phi2_x_spread')
+    out = {name: float(value) for name, value in zip(names, full)}
+    out.update({name + '_err': float(err) for name, err in zip(names, variance.sqrt())})
+    return out
+
+
+def evaluate(model, critic, physics, penalty, n_samples, batch_size,
+             n_blocks, seed):
+    """Evaluate a fixed pair; preserve modes, parameter flags and training RNG."""
+    previous = model.training, critic.training
+    model.eval()
+    critic.eval()
+    ng = physics.E.shape[1]
+    blocks = torch.zeros(n_blocks, 3 + 2 * ng, dtype=torch.float64)
+    counts = torch.full((n_blocks,), n_samples // n_blocks, dtype=torch.int64)
+    counts[:n_samples % n_blocks] += 1
+    statistics = RunningMoments()
+    try:
+        with diagnostic_rng(seed), frozen_critic(critic):
+            for i, size in enumerate(counts.tolist()):
+                for start in range(0, size, batch_size):
+                    nb = min(batch_size, size - start)
+                    with torch.no_grad():
+                        theta = model.sample(nb)
+                        z = theta / physics.sigma
+                        phi, _ = physics.source.theta_to_phi_grid(theta, physics.basis)
+                        phi = phi.reshape(nb, -1).double()
+                        t0 = theta[:, 0].double()
+                        moment_sum = torch.cat((torch.stack((t0.square().sum(),
+                                                            t0.pow(4).sum(),
+                                                            t0.abs().sum())),
+                                                phi.square().sum(0), phi.pow(4).sum(0)))
+                        if not torch.isfinite(moment_sum).all():
+                            raise FloatingPointError('Non-finite generated field moments')
+                        blocks[i] += moment_sum.cpu()
+                    score = physics.score(z, create_graph=False)
+                    out = fisher_objective(critic, z, score, penalty, create_graph=False)
+                    statistics.add(objective=out['objective_per_sample'],
+                                   stein=out['stein_per_sample'], norm2=out['norm2_per_sample'])
+    finally:
+        model.train(previous[0])
+        critic.train(previous[1])
+    physical = block_jackknife(blocks, counts, ng, physics.volume)
+    physical['chi2_dev_hartree'] = 100. * (physical['chi2'] * physics.meff - 1.)
+    physical['chi2_dev_hartree_err'] = 100. * physical['chi2_err'] * physics.meff
+    return dict(n_samples=n_samples, physical=physical, fisher=statistics.summary(),
+                observable_error_method=f'balanced-block jackknife, {n_blocks} blocks',
+                objective_is_optimized_divergence=False)
+
+
+def check_critic_metadata(payload, physics, args):
+    expected = dict(space_dim=args.space_dim, n_modes=args.n_modes,
+                    L=args.L, m2=args.m2, lam=args.lam, dim=physics.dim)
+    found = payload.get('physics', {})
+    for name, value in expected.items():
+        if name not in found or not math.isclose(float(found[name]), float(value),
+                                                 rel_tol=1e-9, abs_tol=1e-10):
+            raise ValueError(f'Critic checkpoint has incompatible {name}: '
+                             f'{found.get(name)} (requested {value})')
+    sigma = payload.get('sigma_probe')
+    if sigma is None or sigma.shape != physics.sigma.shape or not torch.allclose(
+            sigma.to(physics.sigma), physics.sigma, rtol=2e-6, atol=1e-7):
+        raise ValueError('Critic checkpoint uses different whitening coordinates.')
+    if not math.isclose(float(payload.get('penalty', -1)), args.penalty, rel_tol=1e-9):
+        raise ValueError('Use the same --penalty as in the critic calibration.')
+
+
+def cpu_state(module):
+    return {key: value.detach().cpu() for key, value in module.state_dict().items()}
+
+
+def atomic_torch_save(obj, path):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    torch.save(obj, tmp)
+    tmp.replace(path)
+
+
+def critic_payload(critic, config, physics, step):
+    return dict(format_version=1, step=step, step_unit='generator_update',
+                critic_config=critic.configuration(), critic_state_dict=cpu_state(critic),
+                physics=config['physics'], sigma_probe=physics.sigma.cpu(),
+                penalty=config['arguments']['penalty'], config=config)
+
+
+def print_evaluation(label, result):
+    p, f = result['physical'], result['fisher']
+    print(f"  [{label}] chi2={p['chi2']:.6f} +/- {p['chi2_err']:.2e} "
+          f"dev_H={p['chi2_dev_hartree']:+.2f}% "
+          f"U4_0={p['binder_mode0']:+.5f} +/- {p['binder_mode0_err']:.2e}\n"
+          f"       U4_local={p['U4_local']:+.5f} +/- {p['U4_local_err']:.2e} "
+          f"phi2={p['phi2_density']:.6f}\n"
+          f"       J={f['objective']['mean']:+.4e} +/- {f['objective']['stderr']:.2e} "
+          f"Stein={f['stein']['mean']:+.4e} +/- {f['stein']['stderr']:.2e}", flush=True)
+
+
+def audit_critic(model, critic, physics, args, step):
+    """A diagnostic copy adapts to the frozen current generator; never replaces f."""
+    previous = model.training
+    model.eval()
+    try:
+        with diagnostic_rng(args.seed + 9000003 + step):
+            probe = copy.deepcopy(critic).train()
+            optimizer = torch.optim.Adam(probe.parameters(), lr=args.lr_critic)
+            test_seed = args.seed + 9100003 + step
+            before = evaluate(model, probe, physics, args.penalty, args.n_audit_samples,
+                              args.eval_batch_size, args.jackknife_blocks, test_seed)
+            for j in range(args.audit_steps):
+                critic_step(model, probe, physics, optimizer, args.batch_size,
+                            args.penalty, args.accum_critic, args.grad_clip_critic)
+                if (j + 1) % 250 == 0:
+                    print(f'  Audit critique: {j + 1}/{args.audit_steps}', flush=True)
+            # Same independent test configurations for before/after. They do
+            # not enter audit training or checkpoint selection.
+            after = evaluate(model, probe, physics, args.penalty, args.n_audit_samples,
+                             args.eval_batch_size, args.jackknife_blocks, test_seed)
+    finally:
+        model.train(previous)
+    return probe, dict(steps=args.audit_steps, before=before, after=after,
+                        updates_main_pair=False, comparison_uses_same_test_draws=True)
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--source', default='moment_matching_phi4.py')
+    choice = p.add_mutually_exclusive_group()
+    choice.add_argument('--critic_init', help='Calibrated critic_best.pt; generator starts at Hartree')
+    choice.add_argument('--resume', help='Joint training_latest.pt, NOT model_latest.pt')
+    p.add_argument('--space_dim', type=int, choices=(1, 2, 3), default=2)
+    p.add_argument('--n_modes', type=int, default=3)
+    p.add_argument('--L', type=float, default=6.)
+    p.add_argument('--m2', type=float, default=1.)
+    p.add_argument('--lam', type=float, default=0.5)
+    p.add_argument('--device', default='auto')
+    p.add_argument('--threads', type=int, default=4)
+    p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--hidden', type=int, default=64, help='Generator hidden width')
+    p.add_argument('--depth', type=int, default=2, help='Generator hidden layers')
+    p.add_argument('--batch_size', type=int, default=4096)
+    p.add_argument('--n_steps', '--n_epochs', dest='n_steps', type=int, default=5000)
+    p.add_argument('--n_critic', type=int, default=5, help='Critic updates per generator update')
+    p.add_argument('--lr_gen', type=float, default=1e-4)
+    p.add_argument('--lr_critic', type=float, default=1e-3)
+    p.add_argument('--penalty', type=float, default=1.)
+    p.add_argument('--accum_gen', type=int, default=1)
+    p.add_argument('--accum_critic', type=int, default=1)
+    p.add_argument('--grad_clip_gen', type=float, default=10.)
+    p.add_argument('--grad_clip_critic', type=float, default=10.)
+    p.add_argument('--critic_hidden', type=int, nargs='+', default=[128, 128])
+    p.add_argument('--critic_activation', choices=('silu', 'tanh'), default='silu')
+    p.add_argument('--critic_warmup_steps', type=int, default=None,
+                   help='Default 0 with --critic_init, 3000 without a calibrated critic')
+    p.add_argument('--print_every', type=int, default=250)
+    p.add_argument('--save_every', type=int, default=100)
+    p.add_argument('--n_diag_samples', type=int, default=20000)
+    p.add_argument('--n_val_samples', type=int, default=500000, help='Final independent test size')
+    p.add_argument('--eval_batch_size', type=int, default=2048)
+    p.add_argument('--jackknife_blocks', type=int, default=20)
+    p.add_argument('--audit_steps', type=int, default=500, help='Final fixed-generator critic audit; 0 skips it')
+    p.add_argument('--n_audit_samples', type=int, default=65536)
+    p.add_argument('--outdir', default='out_fisher_alternating')
+    a = p.parse_args()
+    resumed = None
+    if a.resume:
+        resumed = torch.load(a.resume, map_location='cpu', weights_only=True)
+        if resumed.get('kind') != 'fisher_phi4_joint' or resumed.get('format_version') != 1:
+            p.error('--resume requires this script\'s training_latest.pt')
+        explicit = {token.split('=')[0] for token in sys.argv[1:] if token.startswith('--')}
+        saved = resumed['config']['arguments']
+        for key in TRAINING_KEYS:
+            if '--' + key in explicit and getattr(a, key) != saved[key]:
+                p.error(f'--resume restores --{key}={saved[key]}; conflicting override')
+            setattr(a, key, saved[key])
+    elif a.critic_warmup_steps is None:
+        a.critic_warmup_steps = 0 if a.critic_init else 3000
+    for name in ('hidden', 'depth', 'batch_size', 'n_critic', 'accum_gen', 'accum_critic',
+                 'print_every', 'save_every', 'eval_batch_size'):
+        if getattr(a, name) < 1:
+            p.error(f'--{name} must be positive')
+    if a.jackknife_blocks < 2:
+        p.error('--jackknife_blocks must be >= 2')
+    for name in ('n_diag_samples', 'n_val_samples', 'n_audit_samples'):
+        if getattr(a, name) < 2 * a.jackknife_blocks:
+            p.error(f'--{name} must be >= 2 * jackknife_blocks')
+    for name in ('n_steps', 'n_modes', 'threads', 'seed', 'audit_steps', 'critic_warmup_steps'):
+        if getattr(a, name) < 0:
+            p.error(f'--{name} must be nonnegative')
+    for name in ('L', 'm2', 'penalty', 'lr_gen', 'lr_critic', 'grad_clip_gen', 'grad_clip_critic'):
+        value = getattr(a, name)
+        if not math.isfinite(value) or value <= 0:
+            p.error(f'--{name} must be finite and positive')
+    if not math.isfinite(a.lam) or a.lam < 0:
+        p.error('--lam must be finite and nonnegative')
+    if len(a.critic_hidden) not in (1, 2) or min(a.critic_hidden) < 1:
+        p.error('--critic_hidden requires one or two positive widths')
+    if resumed and a.n_steps and a.n_steps < resumed['step']:
+        p.error('--n_steps is a TOTAL count and must be >= the saved step (or 0 for evaluation)')
+    return a, resumed
+
+
+def main():
+    a, resumed = arguments()
+    if a.threads:
+        torch.set_num_threads(a.threads)
+    device = ('cuda' if torch.cuda.is_available() else 'cpu') if a.device == 'auto' else a.device
+    if torch.device(device).type not in ('cpu', 'cuda'):
+        raise ValueError('Use cpu or cuda for the source FFT operations.')
+    source, source_path = load_source(a.source)
+    if not hasattr(source, 'MLPSampler'):
+        raise ValueError('Source must provide MLPSampler(dim, hidden, depth, z2).')
+    source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    if resumed and source_hash != resumed['config']['source_sha256']:
+        raise ValueError('Source implementation changed since the joint checkpoint; use the original source.')
+    torch.manual_seed(a.seed)
+    physics = HartreeReference(source, a.n_modes, a.L, a.space_dim, a.m2, a.lam, device)
+    checks = physics.check_source(a.seed + 404)
+    model = source.MLPSampler(physics.dim, hidden=a.hidden, depth=a.depth, z2=True).to(device)
+    if not hasattr(model, 'log_scale') or not getattr(model, 'z2_symmetry', False):
+        raise ValueError('Expected source MLPSampler with log_scale and global Z2 symmetry.')
+    with torch.no_grad():
+        model.log_scale.copy_(physics.sigma.log())
+    if resumed:
+        critic = FisherCritic(**resumed['critic_config']).to(device)
+        model.load_state_dict(resumed['generator_state_dict'])
+        critic.load_state_dict(resumed['critic_state_dict'])
+        check_critic_metadata(resumed, physics, a)
+    elif a.critic_init:
+        critic, metadata = load_critic_checkpoint(a.critic_init, device)
+        check_critic_metadata(metadata, physics, a)
+        cal_hash = metadata.get('config', {}).get('source_sha256')
+        if cal_hash and cal_hash != source_hash:
+            print('NOTE: source modifiee depuis la calibration; parametres, blanchiment et action controles.\n'
+                  '      Verifier aussi que l\'ordre des coefficients Fourier est reste identique.', flush=True)
+    else:
+        critic = FisherCritic(physics.dim, a.critic_hidden, a.critic_activation, odd=True).to(device)
+    gen_optimizer = torch.optim.Adam(model.parameters(), lr=a.lr_gen)
+    critic_optimizer = torch.optim.Adam(critic.parameters(), lr=a.lr_critic)
+    if resumed:
+        gen_optimizer.load_state_dict(resumed['generator_optimizer'])
+        critic_optimizer.load_state_dict(resumed['critic_optimizer'])
+
+    config = dict(arguments=vars(a), source=str(source_path), source_sha256=source_hash,
+                  torch_version=str(torch.__version__), critic_config=critic.configuration(),
+                  generator_class='source.MLPSampler', global_z2=True, source_checks=checks,
+                  physics=dict(space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
+                               lam=a.lam, dim=physics.dim, n_pad=physics.n_pad,
+                               interaction='lambda * integral(phi^4)',
+                               whitening='z=theta/sigma_H; fixed Hartree scales',
+                               m2_eff=physics.meff, sigma_probe=physics.sigma.cpu().tolist()))
+    outdir = Path(a.outdir).expanduser().resolve()
+    outdir.mkdir(parents=True, exist_ok=True)
+    write_json(outdir / 'fisher_training_config.json', config)
+    results = (resumed['results'] if resumed else
+               dict(training=[], diagnostics=[], warmup=[], final=None, audit=None))
+    results['config'] = config
+    results['status'] = 'running'
+    results['final'] = None
+    results['audit'] = None
+    step = resumed['step'] if resumed else 0
+    warmup_done = resumed['warmup_done'] if resumed else 0
+    critic_updates = resumed['critic_updates'] if resumed else 0
+    elapsed_before = resumed.get('elapsed_seconds', 0.) if resumed else 0.
+    start_time = time.perf_counter()
+    if resumed:
+        restore_rng(resumed['rng'])
+    print(f'Device: {device}; threads={torch.get_num_threads()}; dim={physics.dim}\n'
+          f'Action source: {source_path}\n'
+          f'Blanchiment Hartree FIXE: m2_eff={physics.meff:.8f}, chi2_H={1/physics.meff:.8f}\n'
+          f'Generateur: {sum(p.numel() for p in model.parameters())} parametres; Z2 globale\n'
+          f'Critique: {sum(p.numel() for p in critic.parameters())} parametres; divergence exacte\n'
+          f'Alternance: {a.n_critic} pas critique / 1 pas generateur; '
+          f'lr_C={a.lr_critic:g}, lr_G={a.lr_gen:g}, gamma={a.penalty:g}\n'
+          f'Batch effectif par update: C={a.batch_size*a.accum_critic}, G={a.batch_size*a.accum_gen}\n'
+          f'Critique initial: {a.critic_init or a.resume or "nouveau"}; depart au pas {step}', flush=True)
+    print('J est mesure avec le critique courant : sa baisse seule ne prouve pas la convergence.', flush=True)
+
+    def save():
+        results['elapsed_seconds'] = elapsed_before + time.perf_counter() - start_time
+        payload = dict(kind='fisher_phi4_joint', format_version=1, step=step,
+                       warmup_done=warmup_done, critic_updates=critic_updates,
+                       config=config, results=results, rng=capture_rng(),
+                       physics=config['physics'], sigma_probe=physics.sigma.cpu(), penalty=a.penalty,
+                       critic_config=critic.configuration(),
+                       generator_state_dict=cpu_state(model), critic_state_dict=cpu_state(critic),
+                       generator_optimizer=gen_optimizer.state_dict(),
+                       critic_optimizer=critic_optimizer.state_dict(),
+                       elapsed_seconds=results['elapsed_seconds'])
+        atomic_torch_save(payload, outdir / 'training_latest.pt')
+        atomic_torch_save(cpu_state(model), outdir / 'model_latest.pt')
+        atomic_torch_save(critic_payload(critic, config, physics, step), outdir / 'critic_latest.pt')
+        write_json(outdir / 'model_latest_config.json',
+                   dict(model='mlp', hidden=a.hidden, depth=a.depth, z2=True,
+                        space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
+                        lam=a.lam, loss='fisher', source=str(source_path)))
+        write_json(outdir / 'fisher_training_results.json', results)
+
+    def diagnostic(current_step):
+        measurement = evaluate(model, critic, physics, a.penalty, a.n_diag_samples,
+                               a.eval_batch_size, a.jackknife_blocks,
+                               a.seed + 1000003 + current_step)
+        results['diagnostics'].append(dict(step=current_step, metrics=measurement))
+        print_evaluation(current_step, measurement)
+
+    # Establish a resumable initial state before any optimizer update.
+    save()
+    try:
+        if a.n_steps:
+            while warmup_done < a.critic_warmup_steps:
+                item = critic_step(model, critic, physics, critic_optimizer, a.batch_size,
+                                   a.penalty, a.accum_critic, a.grad_clip_critic)
+                warmup_done += 1
+                critic_updates += 1
+                if warmup_done % a.print_every == 0 or warmup_done == a.critic_warmup_steps:
+                    results['warmup'].append(dict(step=warmup_done, **item))
+                    print(f"  Warmup critique {warmup_done}/{a.critic_warmup_steps}: J={item['J']:+.3e}",
+                          flush=True)
+                if warmup_done % a.save_every == 0 or warmup_done == a.critic_warmup_steps:
+                    save()
+        if not resumed or a.n_steps == 0:
+            diagnostic(step)
+            save()
+        for next_step in range(step + 1, a.n_steps + 1):
+            model.train()
+            critic.train()
+            gen_optimizer.zero_grad(set_to_none=True)
+            cstats = []
+            for _ in range(a.n_critic):
+                cstats.append(critic_step(model, critic, physics, critic_optimizer,
+                                          a.batch_size, a.penalty, a.accum_critic,
+                                          a.grad_clip_critic))
+                critic_updates += 1
+            critic_optimizer.zero_grad(set_to_none=True)
+            gstats = generator_step(model, critic, physics, gen_optimizer, a.batch_size,
+                                    a.penalty, a.accum_gen, a.grad_clip_gen)
+            step = next_step
+            cmean = {name: sum(c[name] for c in cstats) / len(cstats)
+                     for name in ('J', 'Stein', 'grad_norm')}
+            cmean['clipped_count'] = sum(c['clipped'] for c in cstats)
+            results['training'].append(dict(step=step, critic=cmean, generator=gstats))
+            if step == 1 or step % a.print_every == 0 or step == a.n_steps:
+                print(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
+                      f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}", flush=True)
+                diagnostic(step)
+            if step % a.save_every == 0 or step % a.print_every == 0 or step == a.n_steps:
+                save()
+
+        print('Validation finale independante...', flush=True)
+        results['final'] = evaluate(model, critic, physics, a.penalty, a.n_val_samples,
+                                    a.eval_batch_size, a.jackknife_blocks,
+                                    a.seed + 7000003 + step)
+        print_evaluation('final', results['final'])
+        save()
+        if a.audit_steps:
+            print(f'Audit final: {a.audit_steps} mises a jour d\'une copie du critique, '
+                  'generateur fige...', flush=True)
+            probe, audit = audit_critic(model, critic, physics, a, step)
+            results['audit'] = audit
+            atomic_torch_save(critic_payload(probe, config, physics, step), outdir / 'critic_audit.pt')
+            for label in ('before', 'after'):
+                j = audit[label]['fisher']['objective']
+                print(f"  Audit {label}: J={j['mean']:+.5e} +/- {j['stderr']:.2e}", flush=True)
+        results['status'] = 'completed'
+        save()
+    except KeyboardInterrupt:
+        print('\nInterrompu : le dernier checkpoint complet est conserve. '
+              f'Reprendre avec --resume {outdir / "training_latest.pt"}', flush=True)
+        return
+    except (FloatingPointError, RuntimeError):
+        print('\nEchec numerique : le dernier checkpoint complet est conserve dans '
+              f'{outdir / "training_latest.pt"}', flush=True)
+        raise
+    print(f"Resultats -> {outdir / 'fisher_training_results.json'}\n"
+          f"Checkpoint complet -> {outdir / 'training_latest.pt'}\n"
+          f"Temps cumule : {results['elapsed_seconds']:.1f} s", flush=True)
+
+
+if __name__ == '__main__':
+    main()
+
