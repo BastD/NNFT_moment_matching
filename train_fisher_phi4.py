@@ -73,6 +73,7 @@ import sys
 import time
 
 import torch
+from tqdm import tqdm
 
 from fisher_critic import (FisherCritic, fisher_objective, frozen_critic,
                            load_critic_checkpoint)
@@ -272,13 +273,22 @@ def critic_payload(critic, config, physics, step):
 
 def print_evaluation(label, result):
     p, f = result['physical'], result['fisher']
-    print(f"  [{label}] chi2={p['chi2']:.6f} +/- {p['chi2_err']:.2e} "
+    tqdm.write(f"  [{label}] chi2={p['chi2']:.6f} +/- {p['chi2_err']:.2e} "
           f"dev_H={p['chi2_dev_hartree']:+.2f}% "
           f"U4_0={p['binder_mode0']:+.5f} +/- {p['binder_mode0_err']:.2e}\n"
           f"       U4_local={p['U4_local']:+.5f} +/- {p['U4_local_err']:.2e} "
           f"phi2={p['phi2_density']:.6f}\n"
           f"       J={f['objective']['mean']:+.4e} +/- {f['objective']['stderr']:.2e} "
-          f"Stein={f['stein']['mean']:+.4e} +/- {f['stein']['stderr']:.2e}", flush=True)
+          f"Stein={f['stein']['mean']:+.4e} +/- {f['stein']['stderr']:.2e}")
+
+
+   # print(f"  [{label}] chi2={p['chi2']:.6f} +/- {p['chi2_err']:.2e} "
+   #       f"dev_H={p['chi2_dev_hartree']:+.2f}% "
+   #       f"U4_0={p['binder_mode0']:+.5f} +/- {p['binder_mode0_err']:.2e}\n"
+   #       f"       U4_local={p['U4_local']:+.5f} +/- {p['U4_local_err']:.2e} "
+   #       f"phi2={p['phi2_density']:.6f}\n"
+   #       f"       J={f['objective']['mean']:+.4e} +/- {f['objective']['stderr']:.2e} "
+   #       f"Stein={f['stein']['mean']:+.4e} +/- {f['stein']['stderr']:.2e}", flush=True)
 
 
 def audit_critic(model, critic, physics, args, step):
@@ -507,7 +517,10 @@ def main():
         if not resumed or a.n_steps == 0:
             diagnostic(step)
             save()
-        for next_step in range(step + 1, a.n_steps + 1):
+        #for next_step in range(step + 1, a.n_steps + 1):
+        for next_step in (pbar := tqdm(range(step + 1, a.n_steps + 1),
+                                       initial=step, total=a.n_steps,
+                                       desc='Fisher', unit='step')):
             model.train()
             critic.train()
             gen_optimizer.zero_grad(set_to_none=True)
@@ -520,14 +533,17 @@ def main():
             critic_optimizer.zero_grad(set_to_none=True)
             gstats = generator_step(model, critic, physics, gen_optimizer, a.batch_size,
                                     a.penalty, a.accum_gen, a.grad_clip_gen)
-            step = next_step
+            #step = next_step
+            pbar.set_postfix(J_C=f"{cmean['J']:+.2e}", J_G=f"{gstats['J']:+.2e}")
             cmean = {name: sum(c[name] for c in cstats) / len(cstats)
                      for name in ('J', 'Stein', 'grad_norm')}
             cmean['clipped_count'] = sum(c['clipped'] for c in cstats)
             results['training'].append(dict(step=step, critic=cmean, generator=gstats))
             if step == 1 or step % a.print_every == 0 or step == a.n_steps:
-                print(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
-                      f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}", flush=True)
+                tqdm.write(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
+                           f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}")
+                #print(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
+                #      f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}", flush=True)
                 diagnostic(step)
             if step % a.save_every == 0 or step % a.print_every == 0 or step == a.n_steps:
                 save()
