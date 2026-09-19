@@ -533,11 +533,11 @@ def main():
             critic_optimizer.zero_grad(set_to_none=True)
             gstats = generator_step(model, critic, physics, gen_optimizer, a.batch_size,
                                     a.penalty, a.accum_gen, a.grad_clip_gen)
-            #step = next_step
-            pbar.set_postfix(J_C=f"{cmean['J']:+.2e}", J_G=f"{gstats['J']:+.2e}")
+            step = next_step
             cmean = {name: sum(c[name] for c in cstats) / len(cstats)
                      for name in ('J', 'Stein', 'grad_norm')}
             cmean['clipped_count'] = sum(c['clipped'] for c in cstats)
+            pbar.set_postfix(J_C=f"{cmean['J']:+.2e}", J_G=f"{gstats['J']:+.2e}")
             results['training'].append(dict(step=step, critic=cmean, generator=gstats))
             if step == 1 or step % a.print_every == 0 or step == a.n_steps:
                 tqdm.write(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
