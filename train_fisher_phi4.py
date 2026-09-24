@@ -29,7 +29,9 @@ in the generator once, using independent fresh batches. The generator step
 differentiates through the score, the critic and its divergence, INCLUDING
 the penalty. Freezing critic weights does not freeze its input derivatives.
 
-The generator is the source's MLPSampler, with its exact global Z2 sampling.
+The generator is the source's MLPSampler, with its exact global Z2 sampling,
+or with --generator siren the SirenSampler of siren_sampler.py (hypernetwork
+-> random SIREN weights -> P_Lambda projection, starting exactly at Hartree).
 It starts at Hartree; sigma_H used by the objective NEVER adapts afterwards.
 Without --critic_init, a 3000-step critic-only warmup is run by default.
 Loaded critic weights start with a fresh Adam optimizer; joint resume restores
@@ -85,7 +87,9 @@ TRAINING_KEYS = (
     'space_dim', 'n_modes', 'L', 'm2', 'lam', 'hidden', 'depth', 'batch_size',
     'n_critic', 'lr_gen', 'lr_critic', 'penalty', 'accum_gen', 'accum_critic',
     'grad_clip_gen', 'grad_clip_critic', 'seed', 'critic_warmup_steps',
-    'critic_hidden', 'critic_activation')
+    'critic_hidden', 'critic_activation', 'generator', 'siren_hidden',
+    'siren_latent', 'hyper_hidden', 'hyper_depth', 'proj_grid', 'omega0_first',
+    'omega0_hidden')
 
 
 @contextmanager
@@ -334,6 +338,16 @@ def arguments():
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--hidden', type=int, default=64, help='Generator hidden width')
     p.add_argument('--depth', type=int, default=2, help='Generator hidden layers')
+    p.add_argument('--generator', choices=('mlp', 'siren'), default='mlp',
+                   help='mlp: source MLPSampler; siren: SirenSampler (siren_sampler.py)')
+    p.add_argument('--siren_hidden', type=int, default=16, help='SIREN width (2 sine layers)')
+    p.add_argument('--siren_latent', type=int, default=16, help='Hypernetwork latent dimension')
+    p.add_argument('--hyper_hidden', type=int, default=128, help='Hypernetwork width')
+    p.add_argument('--hyper_depth', type=int, default=2, help='Hypernetwork hidden layers')
+    p.add_argument('--proj_grid', type=int, default=None,
+                   help='P_Lambda quadrature points per axis (default 2*(4N+1))')
+    p.add_argument('--omega0_first', type=float, default=6.)
+    p.add_argument('--omega0_hidden', type=float, default=1.)
     p.add_argument('--batch_size', type=int, default=4096)
     p.add_argument('--n_steps', '--n_epochs', dest='n_steps', type=int, default=5000)
     p.add_argument('--n_critic', type=int, default=5, help='Critic updates per generator update')
@@ -368,9 +382,12 @@ def arguments():
         for key in TRAINING_KEYS:
             if '--' + key in explicit and getattr(a, key) != saved[key]:
                 p.error(f'--resume restores --{key}={saved[key]}; conflicting override')
-            setattr(a, key, saved[key])
+            setattr(a, key, saved.get(key, p.get_default(key)))
     elif a.critic_warmup_steps is None:
         a.critic_warmup_steps = 0 if a.critic_init else 3000
+    for name in ('siren_hidden', 'siren_latent', 'hyper_hidden', 'hyper_depth'):
+        if getattr(a, name) < 1:
+            p.error(f'--{name} must be positive')
     for name in ('hidden', 'depth', 'batch_size', 'n_critic', 'accum_gen', 'accum_critic',
                  'print_every', 'save_every', 'eval_batch_size'):
         if getattr(a, name) < 1:
@@ -412,11 +429,22 @@ def main():
     torch.manual_seed(a.seed)
     physics = HartreeReference(source, a.n_modes, a.L, a.space_dim, a.m2, a.lam, device)
     checks = physics.check_source(a.seed + 404)
-    model = source.MLPSampler(physics.dim, hidden=a.hidden, depth=a.depth, z2=True).to(device)
-    if not hasattr(model, 'log_scale') or not getattr(model, 'z2_symmetry', False):
-        raise ValueError('Expected source MLPSampler with log_scale and global Z2 symmetry.')
-    with torch.no_grad():
-        model.log_scale.copy_(physics.sigma.log())
+    if a.generator == 'siren':
+        from siren_sampler import SirenSampler
+        # Hartree residual branch + zero hypernetwork head: exactly Hartree at step 0.
+        model = SirenSampler(physics.basis, physics.sigma, latent_dim=a.siren_latent,
+                             hyper_hidden=a.hyper_hidden, hyper_depth=a.hyper_depth,
+                             siren_hidden=a.siren_hidden, proj_grid=a.proj_grid,
+                             omega0_first=a.omega0_first, omega0_hidden=a.omega0_hidden,
+                             z2=True, device=device)
+        generator_class = 'siren_sampler.SirenSampler'
+    else:
+        model = source.MLPSampler(physics.dim, hidden=a.hidden, depth=a.depth, z2=True).to(device)
+        if not hasattr(model, 'log_scale') or not getattr(model, 'z2_symmetry', False):
+            raise ValueError('Expected source MLPSampler with log_scale and global Z2 symmetry.')
+        with torch.no_grad():
+            model.log_scale.copy_(physics.sigma.log())
+        generator_class = 'source.MLPSampler'
     if resumed:
         critic = FisherCritic(**resumed['critic_config']).to(device)
         model.load_state_dict(resumed['generator_state_dict'])
@@ -439,7 +467,7 @@ def main():
 
     config = dict(arguments=vars(a), source=str(source_path), source_sha256=source_hash,
                   torch_version=str(torch.__version__), critic_config=critic.configuration(),
-                  generator_class='source.MLPSampler', global_z2=True, source_checks=checks,
+                  generator_class=generator_class, global_z2=True, source_checks=checks,
                   physics=dict(space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
                                lam=a.lam, dim=physics.dim, n_pad=physics.n_pad,
                                interaction='lambda * integral(phi^4)',
@@ -464,7 +492,7 @@ def main():
     print(f'Device: {device}; threads={torch.get_num_threads()}; dim={physics.dim}\n'
           f'Action source: {source_path}\n'
           f'Blanchiment Hartree FIXE: m2_eff={physics.meff:.8f}, chi2_H={1/physics.meff:.8f}\n'
-          f'Generateur: {sum(p.numel() for p in model.parameters())} parametres; Z2 globale\n'
+          f'Generateur: {generator_class}, {sum(p.numel() for p in model.parameters())} parametres; Z2 globale\n'
           f'Critique: {sum(p.numel() for p in critic.parameters())} parametres; divergence exacte\n'
           f'Alternance: {a.n_critic} pas critique / 1 pas generateur; '
           f'lr_C={a.lr_critic:g}, lr_G={a.lr_gen:g}, gamma={a.penalty:g}\n'
@@ -487,7 +515,12 @@ def main():
         atomic_torch_save(cpu_state(model), outdir / 'model_latest.pt')
         atomic_torch_save(critic_payload(critic, config, physics, step), outdir / 'critic_latest.pt')
         write_json(outdir / 'model_latest_config.json',
-                   dict(model='mlp', hidden=a.hidden, depth=a.depth, z2=True,
+                   dict(model=a.generator, hidden=a.hidden, depth=a.depth, z2=True,
+                        siren=(dict(siren_hidden=a.siren_hidden, siren_latent=a.siren_latent,
+                                    hyper_hidden=a.hyper_hidden, hyper_depth=a.hyper_depth,
+                                    proj_grid=model.proj_grid, omega0_first=a.omega0_first,
+                                    omega0_hidden=a.omega0_hidden)
+                               if a.generator == 'siren' else None),
                         space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
                         lam=a.lam, loss='fisher', source=str(source_path)))
         write_json(outdir / 'fisher_training_results.json', results)
