@@ -279,6 +279,13 @@ def critic_payload(critic, config, physics, step):
 
 def print_evaluation(label, result):
     p, f = result['physical'], result['fisher']
+    if result.get('siren'):
+        h = result['siren']
+        tqdm.write(f"  [{label}] SIREN repliement {h['grid']}^2 vs {h['reference_grid']}^2 : "
+                   f"max={h['alias_max_over_sigma']:.2e} sigma_H, "
+                   f"rms={h['alias_rms_over_sigma']:.1e}, "
+                   f"mode0={h['alias_mode0_max_over_sigma']:.1e} ; "
+                   f"|omega0 W1| max={h['w1_amp_max']:.2f} q99={h['w1_amp_q99']:.2f}")
     tqdm.write(f"  [{label}] chi2={p['chi2']:.6f} +/- {p['chi2_err']:.2e} "
           f"dev_H={p['chi2_dev_hartree']:+.2f}% "
           f"U4_0={p['binder_mode0']:+.5f} +/- {p['binder_mode0_err']:.2e}\n"
@@ -455,7 +462,7 @@ def main():
     physics = HartreeReference(source, a.n_modes, a.L, a.space_dim, a.m2, a.lam, device)
     checks = physics.check_source(a.seed + 404)
     if a.generator == 'siren':
-        from siren_sampler import SirenSampler, load_pretrained
+        from siren_sampler import SirenSampler, load_pretrained, siren_health
         if a.generator_init and not resumed:
             # Pretrained at the Hartree of the SAME (d, N, L, m2, lam): checked.
             model, _ = load_pretrained(
@@ -562,6 +569,8 @@ def main():
         measurement = evaluate(model, critic, physics, a.penalty, a.n_diag_samples,
                                a.eval_batch_size, a.jackknife_blocks,
                                a.seed + 1000003 + current_step)
+        if a.generator == 'siren':
+            measurement['siren'] = siren_health(model, physics.sigma)
         results['diagnostics'].append(dict(step=current_step, metrics=measurement))
         print_evaluation(current_step, measurement)
 
@@ -618,6 +627,8 @@ def main():
         results['final'] = evaluate(model, critic, physics, a.penalty, a.n_val_samples,
                                     a.eval_batch_size, a.jackknife_blocks,
                                     a.seed + 7000003 + step)
+        if a.generator == 'siren':
+            results['final']['siren'] = siren_health(model, physics.sigma, n_samples=1024)
         print_evaluation('final', results['final'])
         save()
         if a.audit_steps:

@@ -481,6 +481,39 @@ def aliasing_diagnostic(model, n_samples=256, grids=None, seed=12345):
     return dict(reference_grid=grids[-1], coefficient_scale=scale, rows=rows)
 
 
+@torch.no_grad()
+def siren_health(model, sigma, n_samples=256, seed=424242):
+    """Controle du repliement PENDANT l'entrainement, en unites physiques.
+
+    Compare c sur la grille de projection M (celle du modele) a c sur 2M,
+    pour n_samples configurations a latents FIXES (generateur local : le
+    flux aleatoire de l'entrainement n'est pas touche). Erreurs divisees par
+    sigma (Hartree), donc comparables aux fluctuations de chaque mode.
+    Renvoie aussi l'amplitude de la premiere couche |omega0 W1|, qui pilote
+    le contenu ultraviolet : sa croissance precede le repliement.
+    """
+    dev = model.Pmat.device
+    gen = torch.Generator(device='cpu').manual_seed(seed)
+    eps = torch.randn(n_samples, model.latent_dim, generator=gen).to(dev)
+    omega = model.weights_from_latent(eps)
+    fine = 2 * model.proj_grid
+    coords, _ = projection_grid(model.basis, fine)
+    coords = periodic_embedding(coords, model.basis.L).to(device=dev, dtype=torch.float32)
+    c_fine = project_weights(model.spec, omega, coords,
+                             projector_matrix(model.basis, fine, dev),
+                             model.omega0_first, model.omega0_hidden)
+    c_grid = project_weights(model.spec, omega, model.coords, model.Pmat,
+                             model.omega0_first, model.omega0_hidden)
+    err = (c_grid - c_fine).abs() / sigma.to(dev)
+    amp = (model.omega0_first * model.spec.split(omega)['W1']).abs()
+    return dict(grid=model.proj_grid, reference_grid=fine,
+                alias_max_over_sigma=float(err.max()),
+                alias_rms_over_sigma=float(err.square().mean().sqrt()),
+                alias_mode0_max_over_sigma=float(err[:, 0].max()),
+                w1_amp_max=float(amp.max()),
+                w1_amp_q99=float(amp.flatten().quantile(0.99)))
+
+
 def pullback_metric(model, eps=None, n_config=8, seed=999):
     """Spectre de G_ij = sum_a (dc_a/domega_i)(dc_a/domega_j).
 
