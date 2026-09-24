@@ -17,11 +17,18 @@ POURQUOI UN HYPERNETWORK ET PAS UN SIREN MODULE
 NNFT definit une theorie par le couple (architecture, loi sur les poids).
 Ici la loi porte bien sur les POIDS du SIREN :
 
-    eps ~ N(0, I_lat)   ->   omega = g_beta(eps)   ->   psi_omega(x)
+    eps ~ N(0, I_D)   ->   omega = g_beta(eps)   ->   psi_omega(x)
 
 omega n'est JAMAIS un parametre : c'est une variable aleatoire. Les
 parametres entrainables sont ceux de l'hypernetwork g_beta. Chaque
 configuration du batch possede son propre SIREN complet (W1,b1,W2,b2,a,b3).
+
+Par defaut g_beta est D -> 64 -> 64 -> P (SiLU), avec la MEME loi latente
+N(0, I_D) que le generateur MLP du benchmark (D=49 : 49 -> 64 -> 64 -> 98).
+Seule la derniere couche differe : elle sort les P poids du SIREN au lieu
+des 2D vecteurs (u, v). Le latent doit avoir au moins D composantes : sinon
+l'image de eps -> c est une sous-variete de dimension < D, la loi de c n'a
+pas de densite et la divergence de Fisher n'est pas definie.
 
 Un SIREN "module" (poids partages, eps en entree) definirait aussi un champ
 aleatoire, mais la loi porterait sur des entrees, pas sur des poids.
@@ -68,19 +75,20 @@ a l'echelle d'initialisation, M = 2(4N+1) = 26 donne une erreur ~1e-4 sigma_H
 le contenu ultraviolet grandit aussi.
 
 ===========================================================================
-INITIALISATION A HARTREE
+SIREN PUR ET PRE-ENTRAINEMENT A HARTREE
 ===========================================================================
-    c = c_siren(omega(eps))  +  sigma_H * eps_res
-        \__ init a zero __/     \___ Hartree ___/
+    c = P_Lambda psi_{g_beta(eps)}        (+ signe Z2)
 
-La derniere couche de l'hypernetwork est initialisee a zero, donc au pas 0
-l'ensemble est EXACTEMENT la gaussienne de Hartree, comme MLPSampler avec sa
-derniere couche nulle. Les courbes d'entrainement sont ainsi comparables
-entre les deux architectures, meme point de depart.
-
-La branche residuelle utilise ses PROPRES latents eps_res, independants de
-ceux de l'hypernetwork : sans quoi le SIREN et la gaussienne partageraient
-leur source d'alea et la covariance initiale serait modifiee.
+Il n'y a PAS de branche gaussienne. Une version anterieure ajoutait
+sigma_H * eps_res avec eps_res independant de eps et initialisait a zero la
+tete de l'hypernetwork ET la derniere couche a du SIREN. Deux defauts :
+  * point selle : psi = a . h2, donc d c / d(W1,b1,W2,b2) = 0 tant que a = 0 ;
+    les couches sinus ne recevaient aucun gradient (verifie, run FNS 5000
+    pas sur GPU : rien d'appris, c_siren ~ 1% de sigma_H) ;
+  * convolution : Hartree + bruit independant ne peut qu'elargir la loi.
+Ici toutes les couches sont initialisees normalement, et le depart a Hartree
+s'obtient par un PRE-ENTRAINEMENT separe (pretrain_siren_hartree.py), dont le
+checkpoint se charge dans train_fisher_phi4.py par --generator_init.
 
 ===========================================================================
 SYMETRIE Z2
@@ -90,6 +98,7 @@ vecteur c final. C'est phi -> -phi, la vraie symetrie de l'action. Un signe
 par mode n'en serait pas une.
 """
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -285,31 +294,30 @@ def project_weights(spec, omega, coords, Pmat, omega0_first, omega0_hidden,
 class SirenSampler(nn.Module):
     """Loi sur les poids d'un SIREN, projetee sur la base orthonormee.
 
-        eps      ~ N(0, I_lat)
+        eps      ~ N(0, I_D)
         omega    = g_beta(eps)                 poids SIREN, ALEATOIRES
         psi      = siren_forward(omega, x)     sur la grille de projection
-        c_siren  = P_Lambda psi                coefficients
-        c        = c_siren + sigma_H * eps_res + (Z2)
+        c        = P_Lambda psi  (+ Z2)        coefficients
 
     Contrat identique a MLPSampler : sample(n) -> (n, dim).
-
-    La branche residuelle gaussienne existe pour une seule raison : demarrer
-    exactement a Hartree, comme les runs existants. hyper_scale=0 au depart
-    (derniere couche nulle) donne c = sigma_H * eps_res exactement.
-    Mettre residual=False pour un SIREN pur, qui demande alors un
-    pre-entrainement separe.
+    Ne demarre PAS a Hartree : pre-entrainer avec pretrain_siren_hartree.py.
     """
 
-    def __init__(self, basis, sigma_hartree, latent_dim=16, hyper_hidden=128,
+    def __init__(self, basis, latent_dim=None, hyper_hidden=64,
                  hyper_depth=2, siren_hidden=16, proj_grid=None,
                  omega0_first=6.0, omega0_hidden=1.0, z2=False,
-                 residual=True, device='cpu'):
+                 device='cpu'):
         super().__init__()
         self.z2_symmetry = bool(z2)
         self.basis, self.dim = basis, basis.dim
-        self.latent_dim = latent_dim
+        if latent_dim is None:
+            latent_dim = basis.dim
+        if latent_dim < basis.dim:
+            raise ValueError(f"latent_dim={latent_dim} < D={basis.dim} : la loi de c "
+                             "n'aurait pas de densite.")
+        self.latent_dim = int(latent_dim)
+        self.hyper_hidden, self.hyper_depth = int(hyper_hidden), int(hyper_depth)
         self.omega0_first, self.omega0_hidden = omega0_first, omega0_hidden
-        self.residual = bool(residual)
         # Grille de projection : par defaut 2x la grille d'action. Suffisant
         # grace au plongement periodique (voir aliasing_diagnostic).
         if proj_grid is None:
@@ -322,27 +330,29 @@ class SirenSampler(nn.Module):
                                                  dtype=torch.float32))
         self.register_buffer('Pmat', projector_matrix(basis, self.proj_grid,
                                                       device))
-        self.register_buffer('sigma_hartree',
-                             sigma_hartree.detach().clone().to(device))
         self.spec = SirenSpec(basis.space_dim, siren_hidden)
         layers, d = [], latent_dim
         for _ in range(hyper_depth):
             layers += [nn.Linear(d, hyper_hidden), nn.SiLU()]
             d = hyper_hidden
         self.hyper = nn.Sequential(*layers)
+        # Init PyTorch standard (non nulle) : chaque eps donne son propre SIREN
+        # et tous les blocs de omega recoivent un gradient des le depart.
         self.head = nn.Linear(d, self.spec.n_weights)
-        # Init a zero : omega = base_weights, et la branche SIREN produit un
-        # champ CONSTANT (b3=0, a=0 => psi=0). Donc c_siren = 0 exactement.
-        nn.init.zeros_(self.head.weight)
-        nn.init.zeros_(self.head.bias)
-        # Poids de base, entrainables, ajoutes a la sortie de l'hypernetwork.
-        # Initialises a la convention SIREN standard, SAUF la derniere couche
-        # laissee a zero pour que psi = 0 au depart.
+        # Poids de base, entrainables, ajoutes a la sortie de l'hypernetwork :
+        # centre de la loi sur omega, a la convention SIREN standard.
         self.base_weights = nn.Parameter(self._initial_weights(siren_hidden))
         self.to(device)
 
+    def config(self):
+        """Arguments du constructeur (hors basis/device), pour les checkpoints."""
+        return dict(latent_dim=self.latent_dim, hyper_hidden=self.hyper_hidden,
+                    hyper_depth=self.hyper_depth, siren_hidden=self.spec.hidden,
+                    proj_grid=self.proj_grid, omega0_first=self.omega0_first,
+                    omega0_hidden=self.omega0_hidden, z2=self.z2_symmetry)
+
     def _initial_weights(self, hidden):
-        """Initialisation SIREN de Sitzmann et al., derniere couche a zero."""
+        """Initialisation SIREN de Sitzmann et al."""
         d = 2 * self.basis.space_dim          # fan-in : gamma(x)
         parts = []
         # Premiere couche : U(-1/d, 1/d), l'echelle d'amplitude est omega0.
@@ -352,8 +362,8 @@ class SirenSampler(nn.Module):
         bound = math.sqrt(6.0 / hidden) / max(self.omega0_hidden, 1e-8)
         parts.append(torch.empty(hidden, hidden).uniform_(-bound, bound))
         parts.append(torch.empty(hidden).uniform_(-bound, bound))
-        # Derniere couche a ZERO -> psi = 0 -> c_siren = 0 -> Hartree exact.
-        parts.append(torch.zeros(hidden))
+        # Derniere couche : meme loi que les couches cachees.
+        parts.append(torch.empty(hidden).uniform_(-bound, bound))
         parts.append(torch.zeros(1))
         return torch.cat([p.reshape(-1) for p in parts])
 
@@ -362,7 +372,7 @@ class SirenSampler(nn.Module):
         return self.base_weights.unsqueeze(0) + self.head(self.hyper(eps))
 
     def field_coefficients(self, eps):
-        """eps -> c_siren (n, dim), sans la branche residuelle ni Z2."""
+        """eps -> c (n, dim), sans le signe Z2."""
         omega = self.weights_from_latent(eps)
         return project_weights(self.spec, omega, self.coords, self.Pmat,
                                self.omega0_first, self.omega0_hidden)
@@ -371,11 +381,6 @@ class SirenSampler(nn.Module):
         dev = self.Pmat.device
         eps = torch.randn(n, self.latent_dim, device=dev)
         c = self.field_coefficients(eps)
-        if self.residual:
-            # Latents INDEPENDANTS : partager eps modifierait la covariance
-            # initiale et l'ensemble ne serait plus exactement Hartree.
-            eps_res = torch.randn(n, self.dim, device=dev)
-            c = c + self.sigma_hartree.unsqueeze(0) * eps_res
         if self.z2_symmetry:
             signs = 2 * torch.randint(0, 2, (n, 1), device=dev) - 1
             c = c * signs.to(dtype=c.dtype)
@@ -392,6 +397,40 @@ class SirenSampler(nn.Module):
         omega = self.weights_from_latent(eps)
         return siren_forward(self.spec.split(omega), coords,
                              self.omega0_first, self.omega0_hidden)
+
+
+PHYSICS_KEYS = ('space_dim', 'n_modes', 'L', 'm2', 'lam')
+
+
+def save_pretrained(path, model, physics, extra=None):
+    """Checkpoint autonome : poids + architecture + physique de la cible."""
+    payload = dict(kind='siren_pretrained', format_version=1,
+                   siren_config=model.config(), physics=dict(physics),
+                   state_dict={k: v.detach().cpu() for k, v in model.state_dict().items()})
+    if extra:
+        payload.update(extra)
+    tmp = str(path) + '.tmp'
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def load_pretrained(path, basis, physics=None, device='cpu'):
+    """Reconstruit un SirenSampler pre-entraine. Si physics est donne,
+    verifie que (d, N, L, m2, lam) coincident : un SIREN pre-entraine sur
+    une autre Hartree ne demarrerait pas au bon endroit."""
+    payload = torch.load(path, map_location='cpu', weights_only=False)
+    if payload.get('kind') != 'siren_pretrained':
+        raise ValueError(f"{path} n'est pas un checkpoint SIREN pre-entraine.")
+    if physics is not None:
+        saved = payload['physics']
+        bad = [k for k in PHYSICS_KEYS
+               if not math.isclose(float(saved[k]), float(physics[k]), rel_tol=1e-9)]
+        if bad:
+            raise ValueError('Physique differente du pre-entrainement : ' +
+                             ', '.join(f'{k}={saved[k]} (ckpt) vs {physics[k]}' for k in bad))
+    model = SirenSampler(basis, device=device, **payload['siren_config'])
+    model.load_state_dict(payload['state_dict'])
+    return model, payload
 
 
 # =============================================================================

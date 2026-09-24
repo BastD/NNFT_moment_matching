@@ -31,7 +31,9 @@ the penalty. Freezing critic weights does not freeze its input derivatives.
 
 The generator is the source's MLPSampler, with its exact global Z2 sampling,
 or with --generator siren the SirenSampler of siren_sampler.py (hypernetwork
--> random SIREN weights -> P_Lambda projection, starting exactly at Hartree).
+-> random SIREN weights -> P_Lambda projection). The pure SIREN does not start
+at Hartree by itself: pass --generator_init siren_pretrained.pt, produced by
+pretrain_siren_hartree.py (implies --generator siren, restores its architecture).
 It starts at Hartree; sigma_H used by the objective NEVER adapts afterwards.
 Without --critic_init, a 3000-step critic-only warmup is run by default.
 Loaded critic weights start with a fresh Adam optimizer; joint resume restores
@@ -341,13 +343,16 @@ def arguments():
     p.add_argument('--generator', choices=('mlp', 'siren'), default='mlp',
                    help='mlp: source MLPSampler; siren: SirenSampler (siren_sampler.py)')
     p.add_argument('--siren_hidden', type=int, default=16, help='SIREN width (2 sine layers)')
-    p.add_argument('--siren_latent', type=int, default=16, help='Hypernetwork latent dimension')
-    p.add_argument('--hyper_hidden', type=int, default=128, help='Hypernetwork width')
+    p.add_argument('--siren_latent', type=int, default=None,
+                   help='Hypernetwork latent dimension (default D)')
+    p.add_argument('--hyper_hidden', type=int, default=64, help='Hypernetwork width')
     p.add_argument('--hyper_depth', type=int, default=2, help='Hypernetwork hidden layers')
     p.add_argument('--proj_grid', type=int, default=None,
                    help='P_Lambda quadrature points per axis (default 2*(4N+1))')
     p.add_argument('--omega0_first', type=float, default=6.)
     p.add_argument('--omega0_hidden', type=float, default=1.)
+    p.add_argument('--generator_init', default=None,
+                   help='siren_pretrained.pt from pretrain_siren_hartree.py (SIREN at Hartree)')
     p.add_argument('--batch_size', type=int, default=4096)
     p.add_argument('--n_steps', '--n_epochs', dest='n_steps', type=int, default=5000)
     p.add_argument('--n_critic', type=int, default=5, help='Critic updates per generator update')
@@ -372,12 +377,30 @@ def arguments():
     p.add_argument('--n_audit_samples', type=int, default=65536)
     p.add_argument('--outdir', default='out_fisher_alternating')
     a = p.parse_args()
+    explicit = {token.split('=')[0] for token in sys.argv[1:] if token.startswith('--')}
+    if a.generator_init:
+        if a.resume:
+            p.error('--generator_init starts a new run; --resume restores the generator itself')
+        if '--generator' in explicit and a.generator != 'siren':
+            p.error('--generator_init requires --generator siren')
+        a.generator = 'siren'
+        saved = torch.load(a.generator_init, map_location='cpu', weights_only=False)
+        if saved.get('kind') != 'siren_pretrained':
+            p.error(f'{a.generator_init} is not a pretrain_siren_hartree.py checkpoint')
+        # The architecture is that of the checkpoint; explicit conflicts are errors.
+        for key, arg in (('latent_dim', 'siren_latent'), ('hyper_hidden', 'hyper_hidden'),
+                         ('hyper_depth', 'hyper_depth'), ('siren_hidden', 'siren_hidden'),
+                         ('proj_grid', 'proj_grid'), ('omega0_first', 'omega0_first'),
+                         ('omega0_hidden', 'omega0_hidden')):
+            value = saved['siren_config'][key]
+            if '--' + arg in explicit and getattr(a, arg) != value:
+                p.error(f'--{arg}={getattr(a, arg)} conflicts with --generator_init ({value})')
+            setattr(a, arg, value)
     resumed = None
     if a.resume:
         resumed = torch.load(a.resume, map_location='cpu', weights_only=True)
         if resumed.get('kind') != 'fisher_phi4_joint' or resumed.get('format_version') != 1:
             p.error('--resume requires this script\'s training_latest.pt')
-        explicit = {token.split('=')[0] for token in sys.argv[1:] if token.startswith('--')}
         saved = resumed['config']['arguments']
         for key in TRAINING_KEYS:
             if '--' + key in explicit and getattr(a, key) != saved[key]:
@@ -386,7 +409,7 @@ def arguments():
     elif a.critic_warmup_steps is None:
         a.critic_warmup_steps = 0 if a.critic_init else 3000
     for name in ('siren_hidden', 'siren_latent', 'hyper_hidden', 'hyper_depth'):
-        if getattr(a, name) < 1:
+        if getattr(a, name) is not None and getattr(a, name) < 1:
             p.error(f'--{name} must be positive')
     for name in ('hidden', 'depth', 'batch_size', 'n_critic', 'accum_gen', 'accum_critic',
                  'print_every', 'save_every', 'eval_batch_size'):
@@ -430,13 +453,24 @@ def main():
     physics = HartreeReference(source, a.n_modes, a.L, a.space_dim, a.m2, a.lam, device)
     checks = physics.check_source(a.seed + 404)
     if a.generator == 'siren':
-        from siren_sampler import SirenSampler
-        # Hartree residual branch + zero hypernetwork head: exactly Hartree at step 0.
-        model = SirenSampler(physics.basis, physics.sigma, latent_dim=a.siren_latent,
-                             hyper_hidden=a.hyper_hidden, hyper_depth=a.hyper_depth,
-                             siren_hidden=a.siren_hidden, proj_grid=a.proj_grid,
-                             omega0_first=a.omega0_first, omega0_hidden=a.omega0_hidden,
-                             z2=True, device=device)
+        from siren_sampler import SirenSampler, load_pretrained
+        if a.generator_init and not resumed:
+            # Pretrained at the Hartree of the SAME (d, N, L, m2, lam): checked.
+            model, _ = load_pretrained(
+                a.generator_init, physics.basis, device=device,
+                physics=dict(space_dim=a.space_dim, n_modes=a.n_modes, L=a.L,
+                             m2=a.m2, lam=a.lam))
+            if not model.z2_symmetry:
+                raise ValueError('Pretrained SIREN lacks the global Z2 symmetry.')
+        else:
+            model = SirenSampler(physics.basis, latent_dim=a.siren_latent,
+                                 hyper_hidden=a.hyper_hidden, hyper_depth=a.hyper_depth,
+                                 siren_hidden=a.siren_hidden, proj_grid=a.proj_grid,
+                                 omega0_first=a.omega0_first, omega0_hidden=a.omega0_hidden,
+                                 z2=True, device=device)
+            if not resumed:
+                print('ATTENTION : SIREN non pre-entraine, le depart n\'est PAS Hartree '
+                      '(utiliser --generator_init).', flush=True)
         generator_class = 'siren_sampler.SirenSampler'
     else:
         model = source.MLPSampler(physics.dim, hidden=a.hidden, depth=a.depth, z2=True).to(device)
@@ -516,10 +550,7 @@ def main():
         atomic_torch_save(critic_payload(critic, config, physics, step), outdir / 'critic_latest.pt')
         write_json(outdir / 'model_latest_config.json',
                    dict(model=a.generator, hidden=a.hidden, depth=a.depth, z2=True,
-                        siren=(dict(siren_hidden=a.siren_hidden, siren_latent=a.siren_latent,
-                                    hyper_hidden=a.hyper_hidden, hyper_depth=a.hyper_depth,
-                                    proj_grid=model.proj_grid, omega0_first=a.omega0_first,
-                                    omega0_hidden=a.omega0_hidden)
+                        siren=(dict(model.config(), generator_init=a.generator_init)
                                if a.generator == 'siren' else None),
                         space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
                         lam=a.lam, loss='fisher', source=str(source_path)))
