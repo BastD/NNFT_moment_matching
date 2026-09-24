@@ -91,7 +91,26 @@ TRAINING_KEYS = (
     'grad_clip_gen', 'grad_clip_critic', 'seed', 'critic_warmup_steps',
     'critic_hidden', 'critic_activation', 'generator', 'siren_hidden',
     'siren_latent', 'hyper_hidden', 'hyper_depth', 'proj_grid', 'omega0_first',
-    'omega0_hidden')
+    'omega0_hidden', 'ema_decay', 'lr_schedule', 'lr_decay_start', 'lr_min_factor')
+
+
+def lr_factor(step, a):
+    """Multiplier of both base learning rates at outer step `step`.
+
+    Constant, or cosine from 1 at lr_decay_start down to lr_min_factor at
+    n_steps. A pure function of the step, so resuming reproduces it exactly.
+    """
+    if a.lr_schedule == 'constant' or step <= a.lr_decay_start:
+        return 1.
+    t = min(1., (step - a.lr_decay_start) / max(1, a.n_steps - a.lr_decay_start))
+    return a.lr_min_factor + (1. - a.lr_min_factor) * 0.5 * (1. + math.cos(math.pi * t))
+
+
+@torch.no_grad()
+def update_ema(ema, model, decay):
+    """ema <- decay * ema + (1 - decay) * model, parameters only."""
+    for pe, p in zip(ema.parameters(), model.parameters()):
+        pe.lerp_(p, 1. - decay)
 
 
 @contextmanager
@@ -374,6 +393,15 @@ def arguments():
     p.add_argument('--critic_activation', choices=('silu', 'tanh'), default='silu')
     p.add_argument('--critic_warmup_steps', type=int, default=None,
                    help='Default 0 with --critic_init, 3000 without a calibrated critic')
+    p.add_argument('--ema_decay', type=float, default=0.,
+                   help='Exponential moving average of the generator weights, evaluated '
+                        'and audited alongside the raw generator (0: off; 0.9995 ~ 2000 steps)')
+    p.add_argument('--lr_schedule', choices=('constant', 'cosine'), default='constant',
+                   help='cosine: both learning rates decay from lr_decay_start to n_steps')
+    p.add_argument('--lr_decay_start', type=int, default=0,
+                   help='Outer step at which the cosine decay starts')
+    p.add_argument('--lr_min_factor', type=float, default=0.05,
+                   help='Final learning rates = lr_min_factor * base values')
     p.add_argument('--print_every', type=int, default=250)
     p.add_argument('--save_every', type=int, default=100)
     p.add_argument('--n_diag_samples', type=int, default=20000)
@@ -410,9 +438,13 @@ def arguments():
             p.error('--resume requires this script\'s training_latest.pt')
         saved = resumed['config']['arguments']
         for key in TRAINING_KEYS:
+            if key not in saved:
+                # Option added after this checkpoint was written: the run never
+                # used it, so an explicit value applies from the resume step on.
+                continue
             if '--' + key in explicit and getattr(a, key) != saved[key]:
                 p.error(f'--resume restores --{key}={saved[key]}; conflicting override')
-            setattr(a, key, saved.get(key, p.get_default(key)))
+            setattr(a, key, saved[key])
         # Provenance only: the generator itself comes from the joint checkpoint.
         a.generator_init = saved.get('generator_init')
     elif a.critic_warmup_steps is None:
@@ -438,6 +470,12 @@ def arguments():
             p.error(f'--{name} must be finite and positive')
     if not math.isfinite(a.lam) or a.lam < 0:
         p.error('--lam must be finite and nonnegative')
+    if not 0. <= a.ema_decay < 1.:
+        p.error('--ema_decay must be in [0, 1)')
+    if not 0. < a.lr_min_factor <= 1.:
+        p.error('--lr_min_factor must be in (0, 1]')
+    if a.lr_schedule == 'cosine' and a.n_steps and not 0 <= a.lr_decay_start < a.n_steps:
+        p.error('--lr_decay_start must be in [0, n_steps)')
     if len(a.critic_hidden) not in (1, 2) or min(a.critic_hidden) < 1:
         p.error('--critic_hidden requires one or two positive widths')
     if resumed and a.n_steps and a.n_steps < resumed['step']:
@@ -508,6 +546,17 @@ def main():
         gen_optimizer.load_state_dict(resumed['generator_optimizer'])
         critic_optimizer.load_state_dict(resumed['critic_optimizer'])
 
+    ema, ema_start = None, None
+    if a.ema_decay:
+        ema = copy.deepcopy(model).requires_grad_(False).eval()
+        if resumed and resumed.get('ema_state_dict') is not None:
+            ema.load_state_dict(resumed['ema_state_dict'])
+            ema_start = resumed['ema_start_step']
+        else:
+            # Starts from the current generator (fresh run, or a run resumed
+            # from a checkpoint written without EMA).
+            ema_start = resumed['step'] if resumed else 0
+
     config = dict(arguments=vars(a), source=str(source_path), source_sha256=source_hash,
                   torch_version=str(torch.__version__), critic_config=critic.configuration(),
                   generator_class=generator_class, global_z2=True, source_checks=checks,
@@ -524,7 +573,9 @@ def main():
     results['config'] = config
     results['status'] = 'running'
     results['final'] = None
+    results['final_ema'] = None
     results['audit'] = None
+    results['ema_start_step'] = ema_start
     step = resumed['step'] if resumed else 0
     warmup_done = resumed['warmup_done'] if resumed else 0
     critic_updates = resumed['critic_updates'] if resumed else 0
@@ -541,6 +592,13 @@ def main():
           f'lr_C={a.lr_critic:g}, lr_G={a.lr_gen:g}, gamma={a.penalty:g}\n'
           f'Batch effectif par update: C={a.batch_size*a.accum_critic}, G={a.batch_size*a.accum_gen}\n'
           f'Critique initial: {a.critic_init or a.resume or "nouveau"}; depart au pas {step}', flush=True)
+    if a.lr_schedule == 'cosine':
+        print(f'lr: cosinus de x1 au pas {a.lr_decay_start} a x{a.lr_min_factor:g} au pas {a.n_steps}',
+              flush=True)
+    if ema is not None:
+        print(f'EMA du generateur: decay={a.ema_decay:g} (~{1 / (1 - a.ema_decay):.0f} pas), '
+              f'depuis le pas {ema_start}; diagnostics, validation finale et audit sur l\'EMA',
+              flush=True)
     print('J est mesure avec le critique courant : sa baisse seule ne prouve pas la convergence.', flush=True)
 
     def save():
@@ -553,9 +611,13 @@ def main():
                        generator_state_dict=cpu_state(model), critic_state_dict=cpu_state(critic),
                        generator_optimizer=gen_optimizer.state_dict(),
                        critic_optimizer=critic_optimizer.state_dict(),
+                       ema_state_dict=cpu_state(ema) if ema is not None else None,
+                       ema_start_step=ema_start,
                        elapsed_seconds=results['elapsed_seconds'])
         atomic_torch_save(payload, outdir / 'training_latest.pt')
         atomic_torch_save(cpu_state(model), outdir / 'model_latest.pt')
+        if ema is not None:
+            atomic_torch_save(cpu_state(ema), outdir / 'model_ema.pt')
         atomic_torch_save(critic_payload(critic, config, physics, step), outdir / 'critic_latest.pt')
         write_json(outdir / 'model_latest_config.json',
                    dict(model=a.generator, hidden=a.hidden, depth=a.depth, z2=True,
@@ -565,14 +627,22 @@ def main():
                         lam=a.lam, loss='fisher', source=str(source_path)))
         write_json(outdir / 'fisher_training_results.json', results)
 
-    def diagnostic(current_step):
-        measurement = evaluate(model, critic, physics, a.penalty, a.n_diag_samples,
-                               a.eval_batch_size, a.jackknife_blocks,
-                               a.seed + 1000003 + current_step)
+    def measure(generator, n_samples, seed, n_health):
+        out = evaluate(generator, critic, physics, a.penalty, n_samples,
+                       a.eval_batch_size, a.jackknife_blocks, seed)
         if a.generator == 'siren':
-            measurement['siren'] = siren_health(model, physics.sigma)
-        results['diagnostics'].append(dict(step=current_step, metrics=measurement))
-        print_evaluation(current_step, measurement)
+            out['siren'] = siren_health(generator, physics.sigma, n_samples=n_health)
+        return out
+
+    def diagnostic(current_step):
+        seed = a.seed + 1000003 + current_step
+        entry = dict(step=current_step, metrics=measure(model, a.n_diag_samples, seed, 256))
+        print_evaluation(current_step, entry['metrics'])
+        if ema is not None:
+            # Same seed: raw and EMA differ by the weights only.
+            entry['metrics_ema'] = measure(ema, a.n_diag_samples, seed, 256)
+            print_evaluation(f'{current_step} EMA', entry['metrics_ema'])
+        results['diagnostics'].append(entry)
 
     # Establish a resumable initial state before any optimizer update.
     save()
@@ -598,6 +668,10 @@ def main():
                                        desc='Fisher', unit='step')):
             model.train()
             critic.train()
+            factor = lr_factor(next_step, a)
+            for optimizer, base in ((gen_optimizer, a.lr_gen), (critic_optimizer, a.lr_critic)):
+                for group in optimizer.param_groups:
+                    group['lr'] = base * factor
             gen_optimizer.zero_grad(set_to_none=True)
             cstats = []
             for _ in range(a.n_critic):
@@ -608,12 +682,15 @@ def main():
             critic_optimizer.zero_grad(set_to_none=True)
             gstats = generator_step(model, critic, physics, gen_optimizer, a.batch_size,
                                     a.penalty, a.accum_gen, a.grad_clip_gen)
+            if ema is not None:
+                update_ema(ema, model, a.ema_decay)
             step = next_step
             cmean = {name: sum(c[name] for c in cstats) / len(cstats)
                      for name in ('J', 'Stein', 'grad_norm')}
             cmean['clipped_count'] = sum(c['clipped'] for c in cstats)
             pbar.set_postfix(J_C=f"{cmean['J']:+.2e}", J_G=f"{gstats['J']:+.2e}")
-            results['training'].append(dict(step=step, critic=cmean, generator=gstats))
+            results['training'].append(dict(step=step, critic=cmean, generator=gstats,
+                                            lr_factor=factor))
             if step == 1 or step % a.print_every == 0 or step == a.n_steps:
                 tqdm.write(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
                            f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}")
@@ -624,17 +701,19 @@ def main():
                 save()
 
         print('Validation finale independante...', flush=True)
-        results['final'] = evaluate(model, critic, physics, a.penalty, a.n_val_samples,
-                                    a.eval_batch_size, a.jackknife_blocks,
-                                    a.seed + 7000003 + step)
-        if a.generator == 'siren':
-            results['final']['siren'] = siren_health(model, physics.sigma, n_samples=1024)
+        final_seed = a.seed + 7000003 + step
+        results['final'] = measure(model, a.n_val_samples, final_seed, 1024)
         print_evaluation('final', results['final'])
+        if ema is not None:
+            results['final_ema'] = measure(ema, a.n_val_samples, final_seed, 1024)
+            print_evaluation('final EMA', results['final_ema'])
         save()
         if a.audit_steps:
+            audited = ema if ema is not None else model
             print(f'Audit final: {a.audit_steps} mises a jour d\'une copie du critique, '
-                  'generateur fige...', flush=True)
-            probe, audit = audit_critic(model, critic, physics, a, step)
+                  f'generateur fige ({"EMA" if ema is not None else "brut"})...', flush=True)
+            probe, audit = audit_critic(audited, critic, physics, a, step)
+            audit['generator'] = 'ema' if ema is not None else 'raw'
             results['audit'] = audit
             atomic_torch_save(critic_payload(probe, config, physics, step), outdir / 'critic_audit.pt')
             for label in ('before', 'after'):
