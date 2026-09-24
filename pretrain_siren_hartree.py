@@ -9,7 +9,7 @@ par jeu (d, N, L, m2, lam). Le checkpoint se charge ensuite dans
 train_fisher_phi4.py avec --generator_init.
 
 ===========================================================================
-PERTE : DISTANCE D'ENERGIE EN COORDONNEES BLANCHIES
+PERTE : DISTANCE D'ENERGIE + WASSERSTEIN TRANCHEE, COORDONNEES BLANCHIES
 ===========================================================================
 Hartree s'echantillonne exactement : z_ref ~ N(0, I_D) en z = c / sigma_H.
 On minimise la distance d'energie entre z_gen et z_ref,
@@ -20,6 +20,19 @@ estimee par U-statistiques (diagonales exclues) sur deux batches frais.
 ED >= 0, = 0 ssi les lois coincident (MMD a noyau distance, caracteristique).
 Pas de critique, pas d'adversaire, pas de largeur de noyau a regler. Le
 blanchiment donne le meme poids a tous les modes.
+
+L'ED seule est AVEUGLE aux queues en dimension D=49 : un mode de kurtosis
++0.44 laisse l'ED au niveau du bruit (mesure), et un pre-entrainement ED
+seul finit avec une kurtosis en exces > 0.1 sur les 49 modes (U4_0 ~ -0.1).
+On ajoute donc la distance de Wasserstein-2 TRANCHEE :
+
+    SW2 = moyenne_u  (1/n) sum_i ( sort(u.z_gen)_i - q_i )^2,
+
+sur les D axes (chaque mode, donc chaque marge) et n_slices directions
+aleatoires unitaires tirees a chaque pas. Pour tout u unitaire, u.z_ref ~
+N(0,1) exactement : on compare aux quantiles EXACTS q_i = Phi^-1((i-1/2)/n),
+sans echantillon de reference. En 1D, W2 compare les quantiles, donc les
+queues. Perte totale : ED + sw_weight * SW2.
 
 ===========================================================================
 VALIDATION
@@ -53,6 +66,23 @@ def pairwise_distance(x, y):
     d2 = (x.square().sum(1, keepdim=True) + y.square().sum(1).unsqueeze(0)
           - 2.0 * x @ y.T)
     return d2.clamp_min(1e-12).sqrt()
+
+
+def gaussian_quantiles(n, device):
+    """q_i = Phi^-1((i - 1/2)/n), quantiles exacts de N(0,1)."""
+    return torch.special.ndtri((torch.arange(n, device=device, dtype=torch.float64) + 0.5) / n).float()
+
+
+def slice_directions(dim, n_slices, device):
+    """Les dim axes puis n_slices directions unitaires aleatoires, (dim, K)."""
+    u = torch.randn(dim, n_slices, device=device)
+    return torch.cat([torch.eye(dim, device=device), u / u.norm(dim=0, keepdim=True)], 1)
+
+
+def sliced_w2(z, directions, quantiles):
+    """W2^2 de chaque projection u.z contre N(0,1), (K,). z : (n, dim)."""
+    proj = (z @ directions).sort(0).values
+    return (proj - quantiles.unsqueeze(1)).square().mean(0)
 
 
 def energy_distance(x, y):
@@ -89,6 +119,11 @@ def validate(model, physics, n_eval, n_ed, seed):
         ref2 = torch.randn(n_ed, physics.dim, device=dev)
         ed = float(energy_distance(zg, ref1)[0])
         floor = float(energy_distance(ref2, ref1)[0])
+        # Marges : W2 de chaque mode, sur TOUS les echantillons de validation.
+        q = gaussian_quantiles(n_eval, dev)
+        eye = torch.eye(physics.dim, device=dev)
+        w2_axes = sliced_w2(z.float(), eye, q)
+        w2_floor = sliced_w2(torch.randn(n_eval, physics.dim, device=dev), eye, q)
     finally:
         torch.set_rng_state(state[0])
         if state[1] is not None:
@@ -109,12 +144,16 @@ def validate(model, physics, n_eval, n_ed, seed):
         chi2=chi2, chi2_hartree=1.0 / physics.meff,
         chi2_dev_hartree_percent=100.0 * (chi2 * physics.meff - 1.0),
         energy_distance=ed, energy_distance_noise_floor=floor,
+        w2_axes_mean=float(w2_axes.mean()), w2_axes_max=float(w2_axes.max()),
+        w2_axes_worst_mode=int(w2_axes.argmax()),
+        w2_axes_noise_floor_max=float(w2_floor.max()),
     )
 
 
 def print_validation(step, v):
     tqdm.write(
         f"  [{step}] ED={v['energy_distance']:.2e} (plancher {v['energy_distance_noise_floor']:+.1e})"
+        f"  W2marges max={v['w2_axes_max']:.1e} (plancher {v['w2_axes_noise_floor_max']:.1e})"
         f"  var(z) in [{v['var_z_min']:.3f}, {v['var_z_max']:.3f}]"
         f"  |corr|max={v['corr_offdiag_max_abs']:.3f}"
         f"  |kurt|max={v['excess_kurtosis_max_abs']:.3f}"
@@ -137,6 +176,10 @@ def arguments():
     p.add_argument('--proj_grid', type=int, default=None, help='Defaut : 2*(4N+1)')
     p.add_argument('--omega0_first', type=float, default=6.)
     p.add_argument('--omega0_hidden', type=float, default=1.)
+    p.add_argument('--sw_weight', type=float, default=10.,
+                   help='Poids de la Wasserstein tranchee (0 : ED seule)')
+    p.add_argument('--n_slices', type=int, default=64,
+                   help='Directions aleatoires par pas, en plus des D axes')
     p.add_argument('--batch_size', type=int, default=2048)
     p.add_argument('--n_steps', type=int, default=5000)
     p.add_argument('--lr', type=float, default=1e-3)
@@ -154,6 +197,8 @@ def arguments():
     for name in ('batch_size', 'n_steps', 'eval_every', 'n_eval', 'n_ed_eval'):
         if getattr(a, name) < 1:
             p.error(f'--{name} must be positive')
+    if a.sw_weight < 0 or a.n_slices < 0:
+        p.error('--sw_weight and --n_slices must be nonnegative')
     if a.batch_size < 2 or a.n_ed_eval < 2:
         p.error('energy distance needs at least 2 samples')
     return a
@@ -184,7 +229,8 @@ def main():
     config = dict(arguments=vars(a), source=str(source_path), source_sha256=source_hash,
                   torch_version=str(torch.__version__), siren_config=model.config(),
                   physics=phys, target='Hartree N(0, I) en z = c/sigma_H',
-                  loss='energy distance (U-statistique), batches frais')
+                  loss=f'energy distance (U-statistique) + {a.sw_weight:g} * sliced W2 '
+                       f'(D axes + {a.n_slices} directions aleatoires, quantiles exacts)')
     results = dict(config=config, training=[], validation=[], final=None,
                    aliasing=None, status='running')
     n_par = sum(p.numel() for p in model.parameters())
@@ -202,6 +248,7 @@ def main():
                                       final=results['final'], status=status))
         write_json(outdir / 'pretrain_results.json', results)
 
+    quantiles = gaussian_quantiles(a.batch_size, device)
     start, step = time.perf_counter(), 0
     v = validate(model, physics, a.n_eval, a.n_ed_eval, a.seed + 1000003)
     results['validation'].append(dict(step=0, **v))
@@ -211,16 +258,19 @@ def main():
         z = model.sample(a.batch_size) / physics.sigma
         ref = torch.randn(a.batch_size, physics.dim, device=device)
         ed, xy, xx, yy = energy_distance(z, ref)
-        if not torch.isfinite(ed):
+        sw = sliced_w2(z, slice_directions(physics.dim, a.n_slices, device), quantiles).mean()
+        loss = ed + a.sw_weight * sw
+        if not torch.isfinite(loss):
             save('failed')
-            raise FloatingPointError('Distance d\'energie non finie')
-        ed.backward()
+            raise FloatingPointError('Perte non finie')
+        loss.backward()
         norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), a.grad_clip))
         opt.step()
         sched.step()
-        results['training'].append(dict(step=step, energy_distance=float(ed),
-                                        grad_norm=norm, lr=sched.get_last_lr()[0]))
-        pbar.set_postfix(ED=f'{float(ed):.2e}')
+        results['training'].append(dict(step=step, loss=float(loss), energy_distance=float(ed),
+                                        sliced_w2=float(sw), grad_norm=norm,
+                                        lr=sched.get_last_lr()[0]))
+        pbar.set_postfix(ED=f'{float(ed):.2e}', SW2=f'{float(sw):.2e}')
         if step % a.eval_every == 0 or step == a.n_steps:
             v = validate(model, physics, a.n_eval, a.n_ed_eval, a.seed + 1000003 + step)
             results['validation'].append(dict(step=step, **v))

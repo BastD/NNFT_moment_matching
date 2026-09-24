@@ -406,6 +406,8 @@ def arguments():
             if '--' + key in explicit and getattr(a, key) != saved[key]:
                 p.error(f'--resume restores --{key}={saved[key]}; conflicting override')
             setattr(a, key, saved.get(key, p.get_default(key)))
+        # Provenance only: the generator itself comes from the joint checkpoint.
+        a.generator_init = saved.get('generator_init')
     elif a.critic_warmup_steps is None:
         a.critic_warmup_steps = 0 if a.critic_init else 3000
     for name in ('siren_hidden', 'siren_latent', 'hyper_hidden', 'hyper_depth'):
