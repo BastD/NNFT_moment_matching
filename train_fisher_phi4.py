@@ -135,11 +135,44 @@ def restore_rng(state):
         torch.cuda.set_rng_state_all([s.cpu() for s in state['cuda']])
 
 
+# A configuration whose critic penalty |f(z)|^2 exceeds this many batch
+# medians is recorded (step, value, z) in results['outliers'].
+OUTLIER_FACTOR = 100.
+MAX_OUTLIERS = 2000
+
+
+def batch_extremes(z, out):
+    """Per-batch tails, measured BEFORE any gradient clipping.
+
+    Off the support of the generated law nothing constrains the critic, so a
+    rare configuration can carry a huge |f|^2 and dominate the batch mean.
+    """
+    norm2 = out['norm2_per_sample'].detach()
+    i = int(norm2.argmax())
+    med = float(norm2.median())
+    item = dict(norm2_max=float(norm2[i]), norm2_median=med,
+                z_absmax=float(z.detach().abs().max()))
+    if item['norm2_max'] > OUTLIER_FACTOR * max(med, 1e-12):
+        item['outlier'] = dict(norm2=item['norm2_max'], norm2_median=med,
+                               objective=float(out['objective_per_sample'][i].detach()),
+                               stein=float(out['stein_per_sample'][i].detach()),
+                               z=[round(float(v), 4) for v in z[i].detach().cpu()])
+    return item
+
+
+def merge_extremes(items):
+    """Max over microbatches; outliers are kept individually."""
+    return dict(norm2_max=max(x['norm2_max'] for x in items),
+                norm2_median=sum(x['norm2_median'] for x in items) / len(items),
+                z_absmax=max(x['z_absmax'] for x in items),
+                outliers=[x['outlier'] for x in items if 'outlier' in x])
+
+
 def critic_step(model, critic, physics, optimizer, batch_size, penalty,
                 accum=1, grad_clip=10.):
     """One critic ascent update. No generator graph is built."""
     optimizer.zero_grad(set_to_none=True)
-    values = []
+    values, extremes = [], []
     for _ in range(accum):
         with torch.no_grad():
             z = model.sample(batch_size) / physics.sigma
@@ -149,19 +182,20 @@ def critic_step(model, critic, physics, optimizer, batch_size, penalty,
             raise FloatingPointError('Non-finite critic objective')
         (-out['objective'] / accum).backward()
         values.append((float(out['objective'].detach()), float(out['stein'].detach())))
+        extremes.append(batch_extremes(z, out))
     norm = float(torch.nn.utils.clip_grad_norm_(
         critic.parameters(), grad_clip, error_if_nonfinite=True))
     optimizer.step()
     return dict(J=sum(v[0] for v in values) / accum,
                 Stein=sum(v[1] for v in values) / accum,
-                grad_norm=norm, clipped=norm > grad_clip)
+                grad_norm=norm, clipped=norm > grad_clip, **merge_extremes(extremes))
 
 
 def generator_step(model, critic, physics, optimizer, batch_size, penalty,
                    accum=1, grad_clip=10.):
     """One generator descent update, including Hessian-of-action terms."""
     optimizer.zero_grad(set_to_none=True)
-    values = []
+    values, extremes = [], []
     with frozen_critic(critic):
         for _ in range(accum):
             # These tensors MUST NOT be detached: the target score must retain
@@ -173,12 +207,13 @@ def generator_step(model, critic, physics, optimizer, batch_size, penalty,
                 raise FloatingPointError('Non-finite generator objective')
             (out['objective'] / accum).backward()
             values.append((float(out['objective'].detach()), float(out['stein'].detach())))
+            extremes.append(batch_extremes(z, out))
     norm = float(torch.nn.utils.clip_grad_norm_(
         model.parameters(), grad_clip, error_if_nonfinite=True))
     optimizer.step()
     return dict(J=sum(v[0] for v in values) / accum,
                 Stein=sum(v[1] for v in values) / accum,
-                grad_norm=norm, clipped=norm > grad_clip)
+                grad_norm=norm, clipped=norm > grad_clip, **merge_extremes(extremes))
 
 
 def observables_from_sums(sums, n, ng, volume):
@@ -574,6 +609,7 @@ def main():
     results['status'] = 'running'
     results['final'] = None
     results['final_ema'] = None
+    results.setdefault('outliers', [])
     results['audit'] = None
     results['ema_start_step'] = ema_start
     step = resumed['step'] if resumed else 0
@@ -686,14 +722,23 @@ def main():
                 update_ema(ema, model, a.ema_decay)
             step = next_step
             cmean = {name: sum(c[name] for c in cstats) / len(cstats)
-                     for name in ('J', 'Stein', 'grad_norm')}
+                     for name in ('J', 'Stein', 'grad_norm', 'norm2_median')}
             cmean['clipped_count'] = sum(c['clipped'] for c in cstats)
+            cmean['norm2_max'] = max(c['norm2_max'] for c in cstats)
+            cmean['z_absmax'] = max(c['z_absmax'] for c in cstats)
+            for source, found in [('critic', o) for c in cstats for o in c.pop('outliers')] + \
+                                 [('generator', o) for o in gstats.pop('outliers')]:
+                if len(results['outliers']) < MAX_OUTLIERS:
+                    results['outliers'].append(dict(step=next_step, source=source, **found))
+                results['outlier_count'] = results.get('outlier_count', 0) + 1
             pbar.set_postfix(J_C=f"{cmean['J']:+.2e}", J_G=f"{gstats['J']:+.2e}")
             results['training'].append(dict(step=step, critic=cmean, generator=gstats,
                                             lr_factor=factor))
             if step == 1 or step % a.print_every == 0 or step == a.n_steps:
                 tqdm.write(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
-                           f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}")
+                           f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}, "
+                           f"|f|^2 max/med G={gstats['norm2_max'] / max(gstats['norm2_median'], 1e-12):.0f}, "
+                           f"outliers cumules={results.get('outlier_count', 0)}")
                 #print(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
                 #      f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}", flush=True)
                 diagnostic(step)
