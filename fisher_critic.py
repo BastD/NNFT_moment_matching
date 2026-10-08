@@ -151,16 +151,24 @@ def exact_divergence(values: Tensor, x: Tensor,
 
 def fisher_objective(critic: nn.Module, samples: Tensor,
                      target_score: Union[Tensor, Callable[[Tensor], Tensor]],
-                     penalty: float = 1.0,
+                     penalty: Union[float, Tensor] = 1.0,
                      create_graph: bool = True) -> Dict[str, Tensor]:
     """Compute J and per-configuration diagnostics; no optimizer is invoked.
+
+    penalty is either a scalar gamma or a vector (gamma_a), one positive value per
+    coordinate: the penalty term is then sum_a gamma_a f_a^2, and the optimum is
+    f*_a = (s_p - s_q)_a / (2 gamma_a), J* = <sum_a (s_p - s_q)_a^2 / (4 gamma_a)>.
+    A per-coordinate penalty reweights the identities without changing their zeros.
 
     target_score may be a tensor or a differentiable callable. It is NEVER
     detached internally during training. create_graph=False is evaluation
     only: all returned tensors are detached. Norms are SUMS over coordinates,
     so the same penalty convention must be used for an analytic reference.
     """
-    if penalty <= 0 or not torch.isfinite(torch.tensor(penalty)):
+    if torch.is_tensor(penalty):
+        if penalty.ndim != 1 or not bool((penalty > 0).all()) or not bool(torch.isfinite(penalty).all()):
+            raise ValueError("penalty vector must be one-dimensional, finite and positive")
+    elif penalty <= 0 or not torch.isfinite(torch.tensor(penalty)):
         raise ValueError("penalty must be finite and positive")
     if samples.ndim != 2 or samples.shape[0] == 0:
         raise ValueError("samples must have nonempty shape (B,D)")
@@ -178,9 +186,15 @@ def fisher_objective(critic: nn.Module, samples: Tensor,
             raise ValueError("Invalid critic output/divergence shape")
         norm2 = values.square().sum(1)
         stein = div + (score * values).sum(1)
-        objective = stein - penalty * norm2
+        if torch.is_tensor(penalty):
+            if penalty.shape != (x.shape[1],):
+                raise ValueError("penalty vector must have one entry per coordinate")
+            pen = (values.square() * penalty.to(values)).sum(1)
+        else:
+            pen = penalty * norm2
+        objective = stein - pen
         result = dict(objective=objective.mean(), stein=stein.mean(),
-                      penalty=penalty * norm2.mean(), norm2=norm2.mean(),
+                      penalty=pen.mean(), norm2=norm2.mean(),
                       objective_per_sample=objective, stein_per_sample=stein,
                       norm2_per_sample=norm2, values=values, divergence=div)
     if not create_graph:

@@ -87,7 +87,8 @@ from calibrate_fisher_hartree import (HartreeReference, RunningMoments,
 
 TRAINING_KEYS = (
     'space_dim', 'n_modes', 'L', 'm2', 'lam', 'hidden', 'depth', 'batch_size',
-    'n_critic', 'lr_gen', 'lr_critic', 'penalty', 'accum_gen', 'accum_critic',
+    'n_critic', 'lr_gen', 'lr_critic', 'penalty', 'penalty_power', 'accum_gen', 'accum_critic',
+    'batch_size_critic', 'batch_size_gen',
     'grad_clip_gen', 'grad_clip_critic', 'seed', 'critic_warmup_steps',
     'critic_hidden', 'critic_activation', 'generator', 'siren_hidden',
     'siren_latent', 'hyper_hidden', 'hyper_depth', 'proj_grid', 'omega0_first',
@@ -367,16 +368,16 @@ def audit_critic(model, critic, physics, args, step):
             probe = copy.deepcopy(critic).train()
             optimizer = torch.optim.Adam(probe.parameters(), lr=args.lr_critic)
             test_seed = args.seed + 9100003 + step
-            before = evaluate(model, probe, physics, args.penalty, args.n_audit_samples,
+            before = evaluate(model, probe, physics, physics.penalty_term, args.n_audit_samples,
                               args.eval_batch_size, args.jackknife_blocks, test_seed)
             for j in range(args.audit_steps):
-                critic_step(model, probe, physics, optimizer, args.batch_size,
-                            args.penalty, args.accum_critic, args.grad_clip_critic)
+                critic_step(model, probe, physics, optimizer, args.batch_size_critic,
+                            physics.penalty_term, args.accum_critic, args.grad_clip_critic)
                 if (j + 1) % 250 == 0:
                     print(f'  Audit critique: {j + 1}/{args.audit_steps}', flush=True)
             # Same independent test configurations for before/after. They do
             # not enter audit training or checkpoint selection.
-            after = evaluate(model, probe, physics, args.penalty, args.n_audit_samples,
+            after = evaluate(model, probe, physics, physics.penalty_term, args.n_audit_samples,
                              args.eval_batch_size, args.jackknife_blocks, test_seed)
     finally:
         model.train(previous)
@@ -415,11 +416,20 @@ def arguments():
     p.add_argument('--generator_init', default=None,
                    help='siren_pretrained.pt from pretrain_siren_hartree.py (SIREN at Hartree)')
     p.add_argument('--batch_size', type=int, default=4096)
+    p.add_argument('--batch_size_critic', type=int, default=None,
+                   help='Batch of each critic update (and of the audit); default: --batch_size')
+    p.add_argument('--batch_size_gen', type=int, default=None,
+                   help='Batch of each generator update; default: --batch_size')
     p.add_argument('--n_steps', '--n_epochs', dest='n_steps', type=int, default=5000)
     p.add_argument('--n_critic', type=int, default=5, help='Critic updates per generator update')
     p.add_argument('--lr_gen', type=float, default=1e-4)
     p.add_argument('--lr_critic', type=float, default=1e-3)
     p.add_argument('--penalty', type=float, default=1.)
+    p.add_argument('--penalty_power', type=float, default=0.,
+                   help='Per-mode penalty gamma_a = penalty * (sigma_a/sigma_0)^p in the whitened '
+                        'coordinates. p=0: uniform (default). p=2: equivalent to training without the '
+                        'Hartree whitening, i.e. all modes weighted equally in the Fisher divergence; '
+                        'the zero mode keeps gamma. Reweights the identities, not the target.')
     p.add_argument('--accum_gen', type=int, default=1)
     p.add_argument('--accum_critic', type=int, default=1)
     p.add_argument('--grad_clip_gen', type=float, default=10.)
@@ -484,10 +494,16 @@ def arguments():
         a.generator_init = saved.get('generator_init')
     elif a.critic_warmup_steps is None:
         a.critic_warmup_steps = 0 if a.critic_init else 3000
+    # Separate critic / generator batches; None means --batch_size (previous behaviour).
+    if a.batch_size_critic is None:
+        a.batch_size_critic = a.batch_size
+    if a.batch_size_gen is None:
+        a.batch_size_gen = a.batch_size
     for name in ('siren_hidden', 'siren_latent', 'hyper_hidden', 'hyper_depth'):
         if getattr(a, name) is not None and getattr(a, name) < 1:
             p.error(f'--{name} must be positive')
-    for name in ('hidden', 'depth', 'batch_size', 'n_critic', 'accum_gen', 'accum_critic',
+    for name in ('hidden', 'depth', 'batch_size', 'batch_size_critic', 'batch_size_gen',
+                 'n_critic', 'accum_gen', 'accum_critic',
                  'print_every', 'save_every', 'eval_batch_size'):
         if getattr(a, name) < 1:
             p.error(f'--{name} must be positive')
@@ -533,6 +549,11 @@ def main():
         raise ValueError('Source implementation changed since the joint checkpoint; use the original source.')
     torch.manual_seed(a.seed)
     physics = HartreeReference(source, a.n_modes, a.L, a.space_dim, a.m2, a.lam, device)
+    # Penalite par mode : gamma_a = gamma (sigma_a/sigma_0)^p (p = 0 : scalaire, comme avant)
+    if a.penalty_power:
+        physics.penalty_term = (a.penalty * (physics.sigma / physics.sigma[0]) ** a.penalty_power).detach()
+    else:
+        physics.penalty_term = a.penalty
     checks = physics.check_source(a.seed + 404)
     if a.generator == 'siren':
         from siren_sampler import SirenSampler, load_pretrained, siren_health
@@ -625,8 +646,9 @@ def main():
           f'Generateur: {generator_class}, {sum(p.numel() for p in model.parameters())} parametres; Z2 globale\n'
           f'Critique: {sum(p.numel() for p in critic.parameters())} parametres; divergence exacte\n'
           f'Alternance: {a.n_critic} pas critique / 1 pas generateur; '
-          f'lr_C={a.lr_critic:g}, lr_G={a.lr_gen:g}, gamma={a.penalty:g}\n'
-          f'Batch effectif par update: C={a.batch_size*a.accum_critic}, G={a.batch_size*a.accum_gen}\n'
+          f'lr_C={a.lr_critic:g}, lr_G={a.lr_gen:g}, gamma={a.penalty:g}'
+          f"{'' if not a.penalty_power else f' x (sigma_a/sigma_0)^{a.penalty_power:g} (de {float(physics.penalty_term.min()):.3g} a {float(physics.penalty_term.max()):.3g})'}\n"
+          f'Batch effectif par update: C={a.batch_size_critic*a.accum_critic}, G={a.batch_size_gen*a.accum_gen}\n'
           f'Critique initial: {a.critic_init or a.resume or "nouveau"}; depart au pas {step}', flush=True)
     if a.lr_schedule == 'cosine':
         print(f'lr: cosinus de x1 au pas {a.lr_decay_start} a x{a.lr_min_factor:g} au pas {a.n_steps}',
@@ -664,7 +686,7 @@ def main():
         write_json(outdir / 'fisher_training_results.json', results)
 
     def measure(generator, n_samples, seed, n_health):
-        out = evaluate(generator, critic, physics, a.penalty, n_samples,
+        out = evaluate(generator, critic, physics, physics.penalty_term, n_samples,
                        a.eval_batch_size, a.jackknife_blocks, seed)
         if a.generator == 'siren':
             out['siren'] = siren_health(generator, physics.sigma, n_samples=n_health)
@@ -685,8 +707,8 @@ def main():
     try:
         if a.n_steps:
             while warmup_done < a.critic_warmup_steps:
-                item = critic_step(model, critic, physics, critic_optimizer, a.batch_size,
-                                   a.penalty, a.accum_critic, a.grad_clip_critic)
+                item = critic_step(model, critic, physics, critic_optimizer, a.batch_size_critic,
+                                   physics.penalty_term, a.accum_critic, a.grad_clip_critic)
                 warmup_done += 1
                 critic_updates += 1
                 if warmup_done % a.print_every == 0 or warmup_done == a.critic_warmup_steps:
@@ -712,12 +734,12 @@ def main():
             cstats = []
             for _ in range(a.n_critic):
                 cstats.append(critic_step(model, critic, physics, critic_optimizer,
-                                          a.batch_size, a.penalty, a.accum_critic,
+                                          a.batch_size_critic, physics.penalty_term, a.accum_critic,
                                           a.grad_clip_critic))
                 critic_updates += 1
             critic_optimizer.zero_grad(set_to_none=True)
-            gstats = generator_step(model, critic, physics, gen_optimizer, a.batch_size,
-                                    a.penalty, a.accum_gen, a.grad_clip_gen)
+            gstats = generator_step(model, critic, physics, gen_optimizer, a.batch_size_gen,
+                                    physics.penalty_term, a.accum_gen, a.grad_clip_gen)
             if ema is not None:
                 update_ema(ema, model, a.ema_decay)
             step = next_step
