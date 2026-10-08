@@ -49,12 +49,14 @@ import math
 import os
 import sys
 import time
+import zlib
 
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from moment_matching_phi4 import FourierBasis, MLPSampler, compute_action, theta_to_phi_grid  # noqa: E402
+from moment_matching_phi4 import FourierBasis, MLPSampler  # noqa: E402
+from probes import Probes  # noqa: E402  (le catalogue de sondes lui-meme)
 from siren_sampler import SirenSampler  # noqa: E402
 
 THEORY = dict(space_dim=2, n_modes=3, L=6.0, m2=1.0, lam=0.5)
@@ -68,124 +70,23 @@ WHICH = {'SD': 'latest', 'FNS': 'ema', 'SIREN': 'ema'}     # generateurs du papi
 
 
 def load_generator(method, run_dir, basis):
+    """Generateur d'un run. Methode connue : poids du papier (WHICH). Run quelconque
+    (--runs) : SIREN si la config en decrit une, EMA si model_ema.pt existe."""
     cfg = json.load(open(os.path.join(run_dir, 'model_latest_config.json')))
+    if method not in WHICH:
+        method = 'SIREN' if cfg.get('siren') else 'MLP'
+        which = 'ema' if os.path.exists(os.path.join(run_dir, 'model_ema.pt')) else 'latest'
+    else:
+        which = WHICH[method]
     if method == 'SIREN':
         kwargs = {k: v for k, v in cfg['siren'].items() if k != 'generator_init'}
         model = SirenSampler(basis, **kwargs)
     else:
         model = MLPSampler(basis.dim, cfg.get('hidden', cfg.get('hidden_dim')), cfg['depth'],
                            z2=cfg.get('z2', True))
-    state = torch.load(os.path.join(run_dir, f'model_{WHICH[method]}.pt'), map_location='cpu')
+    state = torch.load(os.path.join(run_dir, f'model_{which}.pt'), map_location='cpu')
     model.load_state_dict(state)
     return model.eval()
-
-
-class Probes:
-    """Evalue toutes les sondes sur un batch de coefficients c (B, D)."""
-
-    def __init__(self, basis, m2, lam):
-        self.basis, self.m2, self.lam = basis, m2, lam
-        d = basis.space_dim
-        assert d == 2
-        self.D = basis.dim
-        self.V = basis.L ** d
-        self.n = 4 * basis.n_modes + 1
-        with torch.no_grad():
-            E, _ = theta_to_phi_grid(torch.eye(self.D), basis)
-        self.E = E.double()                                   # (D, n, n) : e_a(x) sur la grille
-        self.w = self.V / self.n ** d                         # poids de quadrature
-        gram = torch.einsum('axy,bxy->ab', self.E, self.E) * self.w
-        self.gram_err = float((gram - torch.eye(self.D, dtype=torch.float64)).abs().max())
-        self.k2 = basis.k2_vec.double()
-        self.K = torch.einsum('a,axy->xy', self.E[:, 0, 0], self.E)   # noyau K(r), r = (x, y)
-        # Classes de separations : (min(|dx|,|dy|), max(|dx|,|dy|)) periodiques
-        idx = np.arange(self.n)
-        dper = np.minimum(idx, self.n - idx)
-        keys = {}
-        cls = np.zeros((self.n, self.n), dtype=int)
-        for i in range(self.n):
-            for j in range(self.n):
-                key = (min(dper[i], dper[j]), max(dper[i], dper[j]))
-                cls[i, j] = keys.setdefault(key, len(keys))
-        self.r_keys = sorted(keys, key=lambda k: keys[k])
-        self.r_cls = torch.tensor(cls.reshape(-1))
-        self.n_cls = len(keys)
-        self.r_count = torch.bincount(self.r_cls, minlength=self.n_cls).double()
-        # Couches de k^2 pour les familles en modes
-        k2r = np.round(self.k2.numpy(), 8)
-        self.shells, shell_of = np.unique(k2r, return_inverse=True)
-        self.shell_of = torch.tensor(shell_of)
-        self.n_sh = len(self.shells)
-        self.sh_count = torch.bincount(self.shell_of, minlength=self.n_sh).double()
-        self.names = self._names()
-
-    def _names(self):
-        names = []
-        for fam in ('L1', 'L3', 'L5', 'L7', 'B12', 'B21'):
-            names += [f'{fam} r=({a},{b})' for a, b in self.r_keys]
-        for fam in ('M1', 'M3', 'M5'):
-            names += [f'{fam} k2={k:.2f}' for k in self.shells]
-        names += [f'Ma00 k2={k:.2f}' for k in self.shells[1:]]
-        names += [f'M0aa k2={k:.2f}' for k in self.shells[1:]]
-        return names
-
-    def grad_S(self, c):
-        """dS/dc_a en float64 : (k_a^2 + m2) c_a + 4 lam w sum_x phi^3 e_a."""
-        phi = torch.einsum('ba,axy->bxy', c, self.E)
-        return phi, (self.k2 + self.m2) * c + 4 * self.lam * self.w * torch.einsum(
-            'bxy,axy->ba', phi ** 3, self.E)
-
-    def check_gradient(self):
-        c = torch.randn(64, self.D) * 0.5
-        t = c.clone().requires_grad_(True)
-        ref, = torch.autograd.grad(compute_action(t, self.basis, self.m2, self.lam).sum(), t)
-        _, mine = self.grad_S(c.double())
-        return float((mine - ref.double()).abs().max() / ref.abs().max())
-
-    def _corr(self, F, G):
-        """mean_y F(y + r) G(y) pour toutes les separations r : (B, n, n)."""
-        return torch.fft.ifft2(torch.fft.fft2(F) * torch.fft.fft2(G).conj()).real / self.n ** 2
-
-    def _by_class(self, X):
-        """(B, n, n) -> (B, n_cls) : moyenne sur chaque classe de separations."""
-        B = X.shape[0]
-        out = torch.zeros(B, self.n_cls, dtype=X.dtype)
-        out.index_add_(1, self.r_cls, X.reshape(B, -1))
-        return out / self.r_count
-
-    def _by_shell(self, X):
-        B = X.shape[0]
-        out = torch.zeros(B, self.n_sh, dtype=X.dtype)
-        out.index_add_(1, self.shell_of, X)
-        return out / self.sh_count
-
-    def evaluate(self, c):
-        """Renvoie (T1, T2), chacun (B, n_probes), en float64."""
-        c = c.double()
-        phi, dS = self.grad_S(c)
-        g = torch.einsum('ba,axy->bxy', dS, self.E)
-        K = self.K.unsqueeze(0)
-        T1, T2 = [], []
-        for p in (1, 3, 5, 7):
-            T1.append(self._corr(phi ** p, g))
-            T2.append(p * K * (phi ** (p - 1)).mean((1, 2), keepdim=True))
-        phi2m = (phi ** 2).mean((1, 2), keepdim=True)
-        cphi = self._corr(phi, phi)                               # < phi(y + r) phi(y) >
-        T1.append(self._corr(phi ** 2, phi * g))                  # B12
-        T2.append(self.K[0, 0] * phi2m + 2 * K * cphi)
-        T1.append(self._corr(phi, phi ** 2 * g))                  # B21
-        T2.append(2 * self.K[0, 0] * cphi + K * phi2m)
-        T1 = [self._by_class(x) for x in T1]
-        T2 = [self._by_class(x) for x in T2]
-        for p in (1, 3, 5):                                       # modes
-            T1.append(self._by_shell(c ** p * dS))
-            T2.append(self._by_shell(p * c ** (p - 1)))
-        c0sq = c[:, :1] ** 2
-        T1.append(self._by_shell(c * c0sq * dS)[:, 1:])           # Ma00
-        T2.append(self._by_shell(c0sq.expand_as(c))[:, 1:])
-        T1.append(self._by_shell(c[:, :1] * c ** 2 * dS[:, :1])[:, 1:])   # M0aa
-        T2.append(self._by_shell(c ** 2)[:, 1:])
-        return torch.cat(T1, 1), torch.cat(T2, 1)
 
 
 def accumulate(probes, batches):
@@ -214,7 +115,10 @@ def summarize(blocks):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    p.add_argument('--methods', nargs='+', default=['HMC', 'SD', 'FNS', 'SIREN'])
+    p.add_argument('--methods', nargs='*', default=['HMC', 'SD', 'FNS', 'SIREN'])
+    p.add_argument('--runs', nargs='+', default=[], metavar='NOM=DOSSIER[,DOSSIER...]',
+                   help='runs quelconques, une graine par dossier (ex. SDX=out/a_s0,out/a_s1) ; '
+                        'traites comme des methodes supplementaires')
     p.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2, 3, 4])
     p.add_argument('--n_samples', type=int, default=1_000_000)
     p.add_argument('--batch', type=int, default=16384)
@@ -234,8 +138,12 @@ def main():
     print(f'{len(probes.names)} sondes ; erreur de Gram {probes.gram_err:.1e} ; '
           f'gradient analytique vs autograd (float32) : {probes.check_gradient():.1e}', flush=True)
 
+    extra = {}
+    for item in a.runs:
+        name, dirs = item.split('=', 1)
+        extra[name] = dirs.split(',')
     per_method = {}
-    for method in a.methods:
+    for method in list(a.methods) + list(extra):
         runs = {}
         if method == 'HMC':
             chains = sorted(glob.glob(os.path.join(a.hmc_dir, 's*', 'hmc_configs.npy')))
@@ -248,6 +156,9 @@ def main():
                     for blk in np.array_split(cfg, a.hmc_blocks_per_chain):
                         yield torch.from_numpy(blk.astype(np.float64))
             runs['all'] = hmc_batches
+        elif method in extra:
+            for d in extra[method]:                     # cle = nom du dossier (cache unique)
+                runs[os.path.basename(os.path.normpath(d))] = d
         else:
             for seed in a.seeds:
                 d = os.path.join(a.raven_dir, PATTERNS[method].format(seed))
@@ -265,7 +176,9 @@ def main():
                 blocks = accumulate(probes, src())
             else:
                 model = load_generator(method, src, basis)
-                torch.manual_seed(1000 + seed)
+                # graine des tirages : numero de graine, ou nom du dossier pour --runs
+                torch.manual_seed(1000 + seed if isinstance(seed, int)
+                                  else zlib.crc32(seed.encode()) % 2 ** 31)
 
                 def gen_batches():
                     with torch.no_grad():

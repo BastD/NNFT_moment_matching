@@ -48,6 +48,21 @@ chi2, mode Binder, and pointwise-normalized U4_local use the original physical
 conventions. Errors use a balanced-block jackknife over independent complete
 configurations (not over spatial sites), conditional on the trained model.
 
+Critic: --critic_local_hidden H [H] adds to the MLP critic a local term
+    sigma_a w sum_x e_a(x) psi(phi(x + r)), psi applied at every grid point
+(stencil 1 or 3, --critic_local_stencil), with an exact cheap divergence
+(fisher_critic.HybridCritic). Its last layer starts at zero, so a calibrated
+--critic_init critic is wrapped unchanged.
+
+Objective: --objective fisher (default) trains the generator against the critic;
+--objective probes trains it on FIXED Schwinger-Dyson probes only: the source's
+SD residuals (--probe_sd r246 = R2, R4, R6 as in the fixed-probe runs; r2; none)
+plus families of probes.py (--probe_families, each residual divided by its
+per-sample noise under the initial Hartree ensemble, frozen), with the unbiased
+paired estimator over two independent batches. The critic is then only a
+monitor (--n_critic 0 allowed). --objective fisher+probes adds the probe loss,
+times --probe_weight, to the Fisher objective of the generator.
+
 At the end, --audit_steps 500 trains a COPY of the critic with the generator
 fixed, and evaluates it independently before/after. This does not alter the
 trained pair. Set --audit_steps 0 to omit this additional diagnostic.
@@ -79,8 +94,8 @@ import time
 import torch
 from tqdm import tqdm
 
-from fisher_critic import (FisherCritic, fisher_objective, frozen_critic,
-                           load_critic_checkpoint)
+from fisher_critic import (FisherCritic, HybridCritic, build_critic, fisher_objective,
+                           frozen_critic, load_critic_checkpoint)
 from calibrate_fisher_hartree import (HartreeReference, RunningMoments,
                                      load_source, write_json)
 
@@ -92,7 +107,9 @@ TRAINING_KEYS = (
     'grad_clip_gen', 'grad_clip_critic', 'seed', 'critic_warmup_steps',
     'critic_hidden', 'critic_activation', 'generator', 'siren_hidden',
     'siren_latent', 'hyper_hidden', 'hyper_depth', 'proj_grid', 'omega0_first',
-    'omega0_hidden', 'ema_decay', 'lr_schedule', 'lr_decay_start', 'lr_min_factor')
+    'omega0_hidden', 'ema_decay', 'lr_schedule', 'lr_decay_start', 'lr_min_factor',
+    'critic_local_hidden', 'critic_local_stencil', 'critic_local_activation',
+    'objective', 'probe_sd', 'probe_families', 'probe_weight', 'probe_norm_samples')
 
 
 def lr_factor(step, a):
@@ -192,29 +209,117 @@ def critic_step(model, critic, physics, optimizer, batch_size, penalty,
                 grad_norm=norm, clipped=norm > grad_clip, **merge_extremes(extremes))
 
 
+class ProbeObjective:
+    """Fixed Schwinger-Dyson probes as a generator loss (unbiased paired estimator).
+
+    loss = sum R2^A R2^B + sum R4^A R4^B + sum R6^A R6^B          (source SD, if probe_sd)
+         + weight * sum_h (R_h^A / s_h) (R_h^B / s_h)              (probes.py families)
+    A and B are two independent batches, so E[loss] is exactly the sum of squared
+    population residuals. The SD residuals are those of the fixed-probe runs
+    (source.field_probes / sd_residuals, R1 omitted under the Z2 symmetry, w4 = w6 = 1);
+    s_h is the per-sample standard deviation of probe h under the INITIAL Hartree
+    ensemble, computed once and frozen, so that every identity counts in units of its
+    own noise without moving the zeros of the loss.
+    """
+
+    def __init__(self, source, physics, sd, families, weight, norm_samples, device):
+        self.source, self.physics = source, physics
+        self.sd, self.weight = sd, float(weight)
+        self.families = list(families)
+        self.eye = torch.eye(physics.dim, device=device)
+        self.cubic_scale = None
+        if sd == 'r246':
+            self.cubic_scale = source.cubic_probe_scale(
+                physics.basis, physics.sigma, physics.m2, physics.lam,
+                n_samples=norm_samples, device=device)
+        self.probes = self.mask = self.scale = None
+        if self.families:
+            from probes import Probes
+            self.probes = Probes(physics.basis, physics.m2, physics.lam, device, torch.float32)
+            self.mask = self.probes.mask(self.families)
+            gen = torch.Generator(device='cpu').manual_seed(20261008)
+
+            def hartree(n):
+                return (torch.randn(n, physics.dim, generator=gen).to(device) * physics.sigma)
+            self.scale = self.probes.noise_scale(hartree, norm_samples, mask=self.mask)
+
+    def description(self):
+        return dict(sd=self.sd, families=self.families, weight=self.weight,
+                    n_family_probes=int(self.mask.sum()) if self.mask is not None else 0,
+                    family_noise_scale=(self.scale.cpu().tolist() if self.scale is not None else None),
+                    probe_names=([n for n, m in zip(self.probes.names, self.mask.tolist()) if m]
+                                 if self.probes is not None else None))
+
+    def _residuals(self, theta):
+        out = {}
+        if self.sd != 'none':
+            r246 = self.sd == 'r246'
+            Pi, D, T, P2x = self.source.field_probes(theta, self.physics.basis, self.physics.m2,
+                                                     self.physics.lam, want_cubic=r246)
+            _, R2, R4, R6 = self.source.sd_residuals(
+                Pi, D, self.physics.sigma, self.eye, want_quartic=r246, T=T, phi2_proj=P2x,
+                cubic_scale=self.cubic_scale, basis=self.physics.basis)
+            out.update(R2=R2, R4=R4, R6=R6)
+        if self.probes is not None:
+            out['probes'] = self.probes.residuals(theta, self.mask).mean(0) / self.scale
+        return out
+
+    def loss(self, model, batch_size):
+        """Differentiable paired loss on two fresh batches, and its parts as floats."""
+        ra = self._residuals(model.sample(batch_size))
+        rb = self._residuals(model.sample(batch_size))
+        parts = {}
+        for key in ('R2', 'R4', 'R6'):
+            if ra.get(key) is not None:
+                parts[key] = (ra[key] * rb[key]).sum()
+        if 'probes' in ra:
+            parts['probes'] = self.weight * (ra['probes'] * rb['probes']).sum()
+        total = sum(parts.values())
+        return total, {f'loss_{k}': float(v.detach()) for k, v in parts.items()}
+
+
 def generator_step(model, critic, physics, optimizer, batch_size, penalty,
-                   accum=1, grad_clip=10.):
-    """One generator descent update, including Hessian-of-action terms."""
+                   accum=1, grad_clip=10., use_fisher=True, probe_objective=None):
+    """One generator descent update, including Hessian-of-action terms.
+
+    use_fisher: descend the Fisher objective J of the frozen critic.
+    probe_objective: add the fixed-probe loss (ProbeObjective), or use it alone.
+    """
     optimizer.zero_grad(set_to_none=True)
-    values, extremes = [], []
+    values, extremes, probe_parts = [], [], []
     with frozen_critic(critic):
         for _ in range(accum):
-            # These tensors MUST NOT be detached: the target score must retain
-            # its input derivatives as well as the critic/divergence/penalty.
-            z = model.sample(batch_size) / physics.sigma
-            score = physics.score(z, create_graph=True)
-            out = fisher_objective(critic, z, score, penalty, create_graph=True)
-            if not torch.isfinite(out['objective']):
-                raise FloatingPointError('Non-finite generator objective')
-            (out['objective'] / accum).backward()
-            values.append((float(out['objective'].detach()), float(out['stein'].detach())))
-            extremes.append(batch_extremes(z, out))
+            loss = 0.
+            if use_fisher:
+                # These tensors MUST NOT be detached: the target score must retain
+                # its input derivatives as well as the critic/divergence/penalty.
+                z = model.sample(batch_size) / physics.sigma
+                score = physics.score(z, create_graph=True)
+                out = fisher_objective(critic, z, score, penalty, create_graph=True)
+                if not torch.isfinite(out['objective']):
+                    raise FloatingPointError('Non-finite generator objective')
+                loss = out['objective']
+                values.append((float(out['objective'].detach()), float(out['stein'].detach())))
+                extremes.append(batch_extremes(z, out))
+            if probe_objective is not None:
+                ploss, parts = probe_objective.loss(model, batch_size)
+                if not torch.isfinite(ploss):
+                    raise FloatingPointError('Non-finite probe loss')
+                loss = loss + ploss
+                probe_parts.append(dict(loss_probe_total=float(ploss.detach()), **parts))
+            (loss / accum).backward()
     norm = float(torch.nn.utils.clip_grad_norm_(
         model.parameters(), grad_clip, error_if_nonfinite=True))
     optimizer.step()
-    return dict(J=sum(v[0] for v in values) / accum,
-                Stein=sum(v[1] for v in values) / accum,
-                grad_norm=norm, clipped=norm > grad_clip, **merge_extremes(extremes))
+    if values:
+        item = dict(J=sum(v[0] for v in values) / accum, Stein=sum(v[1] for v in values) / accum,
+                    **merge_extremes(extremes))
+    else:
+        # Pas de critique dans la perte : rien a mesurer (None, et non NaN, pour le JSON)
+        item = dict(J=None, Stein=None, norm2_max=0., norm2_median=1., z_absmax=None, outliers=[])
+    if probe_parts:
+        item.update({k: sum(p[k] for p in probe_parts) / len(probe_parts) for k in probe_parts[0]})
+    return dict(grad_norm=norm, clipped=norm > grad_clip, **item)
 
 
 def observables_from_sums(sums, n, ng, volume):
@@ -436,6 +541,22 @@ def arguments():
     p.add_argument('--grad_clip_critic', type=float, default=10.)
     p.add_argument('--critic_hidden', type=int, nargs='+', default=[128, 128])
     p.add_argument('--critic_activation', choices=('silu', 'tanh'), default='silu')
+    p.add_argument('--critic_local_hidden', type=int, nargs='+', default=None,
+                   help='Add a local term psi(phi(x+r)) to the critic (HybridCritic); widths of psi '
+                        '(one or two layers, e.g. 32 32). Default: MLP critic only')
+    p.add_argument('--critic_local_stencil', type=int, choices=(1, 3), default=1,
+                   help='psi sees phi(x) only (1) or phi(x) and its neighbours (3)')
+    p.add_argument('--critic_local_activation', choices=('silu', 'tanh'), default='silu')
+    p.add_argument('--objective', choices=('fisher', 'probes', 'fisher+probes'), default='fisher',
+                   help='Generator loss: Fisher objective of the critic, fixed SD probes, or both')
+    p.add_argument('--probe_sd', choices=('r246', 'r2', 'none'), default='r246',
+                   help='Source SD residuals in the probe loss: R2, R4, R6 (fixed-probe runs), R2, none')
+    p.add_argument('--probe_families', nargs='*', default=[],
+                   help='Additional probes.py families in the probe loss (e.g. L3 L5 B12 Ma00)')
+    p.add_argument('--probe_weight', type=float, default=1.,
+                   help='Weight of the noise-normalized probes.py families in the probe loss')
+    p.add_argument('--probe_norm_samples', type=int, default=65536,
+                   help='Hartree draws for the frozen probe normalizations')
     p.add_argument('--critic_warmup_steps', type=int, default=None,
                    help='Default 0 with --critic_init, 3000 without a calibrated critic')
     p.add_argument('--ema_decay', type=float, default=0.,
@@ -502,8 +623,17 @@ def arguments():
     for name in ('siren_hidden', 'siren_latent', 'hyper_hidden', 'hyper_depth'):
         if getattr(a, name) is not None and getattr(a, name) < 1:
             p.error(f'--{name} must be positive')
+    if a.n_critic < (0 if a.objective == 'probes' else 1):
+        p.error('--n_critic must be positive (0 is allowed only with --objective probes)')
+    if a.objective != 'fisher' and a.probe_sd == 'none' and not a.probe_families:
+        p.error('--objective with probes needs --probe_sd r2/r246 or --probe_families')
+    if a.objective == 'fisher' and (a.probe_families or '--probe_sd' in explicit):
+        p.error('--probe_* options require --objective probes or fisher+probes')
+    if a.critic_local_hidden is not None and (len(a.critic_local_hidden) not in (1, 2)
+                                              or min(a.critic_local_hidden) < 1):
+        p.error('--critic_local_hidden requires one or two positive widths')
     for name in ('hidden', 'depth', 'batch_size', 'batch_size_critic', 'batch_size_gen',
-                 'n_critic', 'accum_gen', 'accum_critic',
+                 'accum_gen', 'accum_critic',
                  'print_every', 'save_every', 'eval_batch_size'):
         if getattr(a, name) < 1:
             p.error(f'--{name} must be positive')
@@ -515,7 +645,8 @@ def arguments():
     for name in ('n_steps', 'n_modes', 'threads', 'seed', 'audit_steps', 'critic_warmup_steps'):
         if getattr(a, name) < 0:
             p.error(f'--{name} must be nonnegative')
-    for name in ('L', 'm2', 'penalty', 'lr_gen', 'lr_critic', 'grad_clip_gen', 'grad_clip_critic'):
+    for name in ('L', 'm2', 'penalty', 'lr_gen', 'lr_critic', 'grad_clip_gen', 'grad_clip_critic',
+                 'probe_weight'):
         value = getattr(a, name)
         if not math.isfinite(value) or value <= 0:
             p.error(f'--{name} must be finite and positive')
@@ -582,20 +713,38 @@ def main():
         with torch.no_grad():
             model.log_scale.copy_(physics.sigma.log())
         generator_class = 'source.MLPSampler'
+    def with_local_term(mlp):
+        # MLP critic -> HybridCritic if requested; the local term starts at zero.
+        if a.critic_local_hidden is None:
+            return mlp
+        return HybridCritic(mlp, physics.E, physics.sigma, physics.measure,
+                            (physics.n_pad,) * a.space_dim, a.critic_local_hidden,
+                            a.critic_local_stencil, a.critic_local_activation).to(device)
+
     if resumed:
-        critic = FisherCritic(**resumed['critic_config']).to(device)
+        critic = build_critic(resumed['critic_config']).to(device)
         model.load_state_dict(resumed['generator_state_dict'])
         critic.load_state_dict(resumed['critic_state_dict'])
         check_critic_metadata(resumed, physics, a)
     elif a.critic_init:
         critic, metadata = load_critic_checkpoint(a.critic_init, device)
         check_critic_metadata(metadata, physics, a)
+        if isinstance(critic, HybridCritic):
+            if a.critic_local_hidden is not None:
+                raise ValueError('--critic_init is already a hybrid critic: drop --critic_local_*')
+        else:
+            critic = with_local_term(critic)
         cal_hash = metadata.get('config', {}).get('source_sha256')
         if cal_hash and cal_hash != source_hash:
             print('NOTE: source modifiee depuis la calibration; parametres, blanchiment et action controles.\n'
                   '      Verifier aussi que l\'ordre des coefficients Fourier est reste identique.', flush=True)
     else:
-        critic = FisherCritic(physics.dim, a.critic_hidden, a.critic_activation, odd=True).to(device)
+        critic = with_local_term(
+            FisherCritic(physics.dim, a.critic_hidden, a.critic_activation, odd=True).to(device))
+    probe_objective = None
+    if a.objective != 'fisher':
+        probe_objective = ProbeObjective(source, physics, a.probe_sd, a.probe_families,
+                                         a.probe_weight, a.probe_norm_samples, device)
     gen_optimizer = torch.optim.Adam(model.parameters(), lr=a.lr_gen)
     critic_optimizer = torch.optim.Adam(critic.parameters(), lr=a.lr_critic)
     if resumed:
@@ -620,7 +769,8 @@ def main():
                                lam=a.lam, dim=physics.dim, n_pad=physics.n_pad,
                                interaction='lambda * integral(phi^4)',
                                whitening='z=theta/sigma_H; fixed Hartree scales',
-                               m2_eff=physics.meff, sigma_probe=physics.sigma.cpu().tolist()))
+                               m2_eff=physics.meff, sigma_probe=physics.sigma.cpu().tolist()),
+                  probe_objective=probe_objective.description() if probe_objective else None)
     outdir = Path(a.outdir).expanduser().resolve()
     outdir.mkdir(parents=True, exist_ok=True)
     write_json(outdir / 'fisher_training_config.json', config)
@@ -644,7 +794,11 @@ def main():
           f'Action source: {source_path}\n'
           f'Blanchiment Hartree FIXE: m2_eff={physics.meff:.8f}, chi2_H={1/physics.meff:.8f}\n'
           f'Generateur: {generator_class}, {sum(p.numel() for p in model.parameters())} parametres; Z2 globale\n'
-          f'Critique: {sum(p.numel() for p in critic.parameters())} parametres; divergence exacte\n'
+          f'Critique: {type(critic).__name__}, {sum(p.numel() for p in critic.parameters())} parametres; '
+          f'divergence exacte'
+          f"{'' if not isinstance(critic, HybridCritic) else f' (terme local {critic.local_hidden}, gabarit {critic.stencil})'}\n"
+          f'Objectif du generateur: {a.objective}'
+          f"{'' if probe_objective is None else f' (SD {a.probe_sd}, familles {a.probe_families or []}, poids {a.probe_weight:g})'}\n"
           f'Alternance: {a.n_critic} pas critique / 1 pas generateur; '
           f'lr_C={a.lr_critic:g}, lr_G={a.lr_gen:g}, gamma={a.penalty:g}'
           f"{'' if not a.penalty_power else f' x (sigma_a/sigma_0)^{a.penalty_power:g} (de {float(physics.penalty_term.min()):.3g} a {float(physics.penalty_term.max()):.3g})'}\n"
@@ -682,7 +836,7 @@ def main():
                         siren=(dict(model.config(), generator_init=a.generator_init)
                                if a.generator == 'siren' else None),
                         space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
-                        lam=a.lam, loss='fisher', source=str(source_path)))
+                        lam=a.lam, loss=a.objective, source=str(source_path)))
         write_json(outdir / 'fisher_training_results.json', results)
 
     def measure(generator, n_samples, seed, n_health):
@@ -739,28 +893,37 @@ def main():
                 critic_updates += 1
             critic_optimizer.zero_grad(set_to_none=True)
             gstats = generator_step(model, critic, physics, gen_optimizer, a.batch_size_gen,
-                                    physics.penalty_term, a.accum_gen, a.grad_clip_gen)
+                                    physics.penalty_term, a.accum_gen, a.grad_clip_gen,
+                                    use_fisher=(a.objective != 'probes'),
+                                    probe_objective=probe_objective)
             if ema is not None:
                 update_ema(ema, model, a.ema_decay)
             step = next_step
-            cmean = {name: sum(c[name] for c in cstats) / len(cstats)
-                     for name in ('J', 'Stein', 'grad_norm', 'norm2_median')}
-            cmean['clipped_count'] = sum(c['clipped'] for c in cstats)
-            cmean['norm2_max'] = max(c['norm2_max'] for c in cstats)
-            cmean['z_absmax'] = max(c['z_absmax'] for c in cstats)
+            if cstats:
+                cmean = {name: sum(c[name] for c in cstats) / len(cstats)
+                         for name in ('J', 'Stein', 'grad_norm', 'norm2_median')}
+                cmean['clipped_count'] = sum(c['clipped'] for c in cstats)
+                cmean['norm2_max'] = max(c['norm2_max'] for c in cstats)
+                cmean['z_absmax'] = max(c['z_absmax'] for c in cstats)
+            else:   # --objective probes --n_critic 0 : pas de critique entraine
+                cmean = dict(J=None, Stein=None, grad_norm=0., norm2_median=None,
+                             clipped_count=0, norm2_max=None, z_absmax=None)
             for source, found in [('critic', o) for c in cstats for o in c.pop('outliers')] + \
                                  [('generator', o) for o in gstats.pop('outliers')]:
                 if len(results['outliers']) < MAX_OUTLIERS:
                     results['outliers'].append(dict(step=next_step, source=source, **found))
                 results['outlier_count'] = results.get('outlier_count', 0) + 1
-            pbar.set_postfix(J_C=f"{cmean['J']:+.2e}", J_G=f"{gstats['J']:+.2e}")
+            fmt = lambda x, spec: 'n/a' if x is None else format(x, spec)
+            pbar.set_postfix(J_C=fmt(cmean['J'], '+.2e'), J_G=fmt(gstats['J'], '+.2e'))
             results['training'].append(dict(step=step, critic=cmean, generator=gstats,
                                             lr_factor=factor))
             if step == 1 or step % a.print_every == 0 or step == a.n_steps:
-                tqdm.write(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
+                tqdm.write(f"  [{step}] train J_C={fmt(cmean['J'], '+.3e')}, J_G={fmt(gstats['J'], '+.3e')}, "
                            f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}, "
                            f"|f|^2 max/med G={gstats['norm2_max'] / max(gstats['norm2_median'], 1e-12):.0f}, "
-                           f"outliers cumules={results.get('outlier_count', 0)}")
+                           f"outliers cumules={results.get('outlier_count', 0)}"
+                           + ('' if probe_objective is None else ', sondes ' + ', '.join(
+                               f"{k[5:]}={v:+.3e}" for k, v in gstats.items() if k.startswith('loss_'))))
                 #print(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
                 #      f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}", flush=True)
                 diagnostic(step)

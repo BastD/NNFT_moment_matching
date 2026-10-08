@@ -79,3 +79,15 @@ noeud CPU complet, ~2 h. Relancer la meme commande saute les points termines.
 sbatch cluster/hmc_scan.sbatch                                                                  # sur Raven
 rsync -av raven:/ptmp/<login>/nnft/hmc_scan ~/Documents/Recherche/NNFT_moment_matching/output_mm/  # depuis le Mac
 ```
+
+## 7. Trois tests sur le Cos-net (octobre 2026)
+
+- `fns_cosnet_b65536.sbatch` : protocole commun avec des batchs de 65 536 (critique et
+  generateur). D'abord la mesure du temps par pas (1000 pas), puis deux graines.
+- `fns_cosnet_hybrid.sbatch` : critique hybride MLP + terme local psi(phi(x+r))
+  (`--critic_local_hidden`, `--critic_local_stencil`), gabarits 1 et 3, deux graines chacun.
+- `sd_probes.sbatch` : sondes fixes seules (`--objective probes`) ; controle R2/R4/R6 et
+  version etendue avec les familles L5, B12, Ma00, M5 de `probes.py`.
+
+Evaluation des nouveaux runs par le catalogue de sondes (CPU, apres rapatriement) :
+`EXTRA="NOM=dossier1,dossier2 ..." bash run_probe_residuals.sh`.
