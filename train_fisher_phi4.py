@@ -645,7 +645,10 @@ def arguments():
     for name in ('n_steps', 'n_modes', 'threads', 'seed', 'audit_steps', 'critic_warmup_steps'):
         if getattr(a, name) < 0:
             p.error(f'--{name} must be nonnegative')
-    for name in ('L', 'm2', 'penalty', 'lr_gen', 'lr_critic', 'grad_clip_gen', 'grad_clip_critic',
+    # m2 <= 0 est permis (pres de la transition) : Hartree a toujours une racine positive si lam > 0
+    if not math.isfinite(a.m2) or (a.m2 <= 0 and not a.lam > 0):
+        p.error('--m2 must be finite, and m2 <= 0 requires --lam > 0')
+    for name in ('L', 'penalty', 'lr_gen', 'lr_critic', 'grad_clip_gen', 'grad_clip_critic',
                  'probe_weight'):
         value = getattr(a, name)
         if not math.isfinite(value) or value <= 0:

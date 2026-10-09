@@ -83,6 +83,22 @@ def load_source(path):
     return module, path
 
 
+def positive_hartree_meff(k2, volume, m2, lam, prefactor=12.0):
+    """Racine positive de x = m2 + prefactor lam (1/V) sum_a 1/(k_a^2 + x), par bissection.
+
+    Valable pour tout m2, y compris m2 <= 0 (voir HartreeReference) ; identique a hmc_scan.py.
+    """
+    k2 = [float(v) for v in k2]
+    f = lambda x: x - m2 - prefactor * lam * sum(1.0 / (k + x) for k in k2) / volume
+    lo, hi = 1e-12, max(1.0, abs(m2)) + prefactor * lam * len(k2) / volume + 1.0
+    if not f(lo) < 0 < f(hi):
+        raise ValueError("Bissection Hartree : intervalle initial invalide.")
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if f(mid) < 0 else (lo, mid)
+    return 0.5 * (lo + hi)
+
+
 class HartreeReference:
     """Fixed Gaussian and exact source-action score in z=theta/sigma_H."""
 
@@ -96,7 +112,14 @@ class HartreeReference:
         # explicitly uses complex64 for synthesis.
         k2 = self.basis.k2_vec.detach().cpu().double()
         self.meff, ok = source.hartree_meff(k2, self.volume, m2, lam)
+        self.hartree_solver = "source"
         if not ok or not math.isfinite(self.meff) or self.meff <= 0:
+            # Le solveur de la source part de m2_eff = m2 et echoue des que m2 <= 0. En volume
+            # fini, x - m2 - 12 lam G(x) croit strictement de -inf (terme 1/(V x) du mode zero)
+            # a +inf sur x > 0 : la racine positive existe et est unique ; bissection.
+            self.meff = positive_hartree_meff(k2, self.volume, m2, lam)
+            self.hartree_solver = "bisection"
+        if not math.isfinite(self.meff) or self.meff <= 0:
             raise ValueError("Pas de solution Hartree positive convergee pour ces parametres.")
         self.sigma = (self.basis.k2_vec + self.meff).rsqrt().detach()
         self.variance = float((1.0 / (k2 + self.meff)).sum() / self.volume)
@@ -324,7 +347,10 @@ def arguments():
         p.error('Validation and test need at least two samples')
     if a.n_steps < 0 or a.n_modes < 0 or a.threads < 0 or a.seed < 0:
         p.error('n_steps, n_modes, threads and seed must be nonnegative')
-    for name in ('L', 'm2', 'penalty', 'lr', 'grad_clip'):
+    # m2 <= 0 est permis (pres de la transition) : Hartree a toujours une racine positive si lam > 0
+    if not math.isfinite(a.m2) or (a.m2 <= 0 and not a.lam > 0):
+        p.error('--m2 must be finite, and m2 <= 0 requires --lam > 0')
+    for name in ('L', 'penalty', 'lr', 'grad_clip'):
         if not math.isfinite(getattr(a, name)) or getattr(a, name) <= 0:
             p.error(f'--{name} must be finite and positive')
     if not math.isfinite(a.lam) or a.lam < 0:

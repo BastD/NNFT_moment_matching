@@ -1,0 +1,57 @@
+#!/bin/bash -l
+# Runs pres du point critique (m2 = M2, defaut -1.9 ; L = 6, N = 3, lambda = 0.5), apres
+# critical_prep.sbatch. Protocoles issus des tests a m2 = 1 (notes, annexe E) :
+#   0, 1 : FNS Cos-net, taux CONSTANTS (pas de decroissance, qui figeait les runs), lr_G 1e-4
+#          (comme l'ancien run qui convergeait le plus vite), lr_C 3e-3, n_c = 5, EMA, clip 1 / 10
+#   2, 3 : FNS SIREN, memes taux que le protocole actuel (5e-5 / 3e-3), constants, EMA ; on
+#          montre le generateur instantane et l'EMA (decroissance retiree : a tester ici)
+#   4, 5 : sondes fixes, controle R2/R4/R6 (--objective probes), 10 000 pas, batchs 65 536
+#   6, 7 : sondes fixes etendues : + L5 B12 Ma00 M0aa M5 (Ma00 et M0aa : correlations avec le
+#          mode zero, central pres de la transition)
+# Graines : element pair -> 0, impair -> 1. Reprise automatique si un checkpoint existe.
+#     sbatch --dependency=afterok:<job de critical_prep> cluster/critical_runs.sbatch
+#SBATCH -J nnft_crit
+#SBATCH -o /ptmp/%u/nnft/logs/crit.%A_%a.out
+#SBATCH -e /ptmp/%u/nnft/logs/crit.%A_%a.err
+#SBATCH --array=0-7
+#SBATCH --ntasks=1
+#SBATCH --constraint="gpu"
+#SBATCH --gres=gpu:a100:1
+#SBATCH --cpus-per-task=18
+#SBATCH --mem=60000
+#SBATCH --time=14:00:00
+
+source ~/NNFT_moment_matching/cluster/common.sh
+M2=${M2:--1.9}; L=6; N=3
+TAG=m2_${M2}_L${L}_N${N}
+BASE=$OUT/critical/$TAG
+CAL=$BASE/critic_hartree/critic_best.pt
+SEED=$((SLURM_ARRAY_TASK_ID % 2))
+PHYS="--space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5"
+EVAL="--print_every 1000 --save_every 1000 --n_diag_samples 20000 --n_val_samples 500000 \
+      --eval_batch_size 2048 --jackknife_blocks 20 --audit_steps 500 --n_audit_samples 65536 \
+      --threads 4 --device cuda --seed $SEED"
+
+case $SLURM_ARRAY_TASK_ID in
+  0|1) RUN=$BASE/FNS_COSNET_const_lrG_1e-4_s$SEED
+       INIT="--critic_init $CAL"
+       ARGS="--generator mlp --hidden 64 --depth 2 --batch_size 4096 --n_steps 200000 --n_critic 5 \
+             --lr_gen 1e-4 --lr_critic 3e-3 --penalty 1 --lr_schedule constant --ema_decay 0.9998 \
+             --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
+  2|3) RUN=$BASE/FNS_SIREN_const_lrG_5e-5_s$SEED
+       INIT="--critic_init $CAL --generator_init $BASE/SIREN_pretrain_s$SEED/siren_pretrained.pt"
+       ARGS="--batch_size 4096 --n_steps 200000 --n_critic 5 \
+             --lr_gen 5e-5 --lr_critic 3e-3 --penalty 1 --lr_schedule constant --ema_decay 0.9998 \
+             --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
+  4|5|6|7)
+       if [ $SLURM_ARRAY_TASK_ID -le 5 ]; then VAR=CTRL; FAM=""; else VAR=EXT; FAM="--probe_families L5 B12 Ma00 M0aa M5"; fi
+       RUN=$BASE/SDPROBES_${VAR}_s$SEED
+       INIT="--critic_init $CAL"
+       ARGS="--generator mlp --hidden 64 --depth 2 --objective probes --probe_sd r246 $FAM \
+             --probe_norm_samples 65536 --batch_size_gen 65536 --batch_size_critic 4096 --n_steps 10000 \
+             --n_critic 1 --lr_gen 1e-3 --lr_critic 3e-3 --penalty 1 --lr_schedule constant \
+             --grad_clip_gen 10 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
+esac
+echo "element $SLURM_ARRAY_TASK_ID, m2 = $M2, graine $SEED -> $RUN"
+if [ -f $RUN/training_latest.pt ]; then START="--resume $RUN/training_latest.pt"; else START="$INIT"; fi
+srun python -u train_fisher_phi4.py $START $PHYS $ARGS $EVAL --outdir $RUN
