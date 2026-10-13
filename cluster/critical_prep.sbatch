@@ -9,7 +9,9 @@
 #     JOB=$(sbatch --parsable cluster/critical_prep.sbatch)
 #     sbatch --dependency=afterok:$JOB cluster/critical_runs.sbatch
 #     (autre point : --export=ALL,M2=-1.0 sur les deux commandes)
-#     Autre taille, Cos-net seul : --export=ALL,L=12,SKIP_SIREN=1
+#     Autre taille, calibration seule (a verifier avant les runs) : --export=ALL,L=12,SKIP_SIREN=1
+#     Duree de calibration : CAL_STEPS (defaut 10 000). Pour la refaire plus longue, supprimer
+#     d'abord $OUT/critical/<tag>/critic_hartree (une calibration terminee est sautee).
 #SBATCH -J nnft_crit_prep
 #SBATCH -o /ptmp/%u/nnft/logs/crit_prep.%j.out
 #SBATCH -e /ptmp/%u/nnft/logs/crit_prep.%j.err
@@ -30,7 +32,7 @@ mkdir -p $OUT/critical/$TAG
 
 if [ ! -f $CAL/critic_best.pt ]; then
   srun python -u calibrate_fisher_hartree.py --space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5 \
-      --batch_size 4096 --n_steps 10000 --hidden 128 128 --activation silu --penalty 1 --lr 1e-3 \
+      --batch_size 4096 --n_steps ${CAL_STEPS:-10000} --hidden 128 128 --activation silu --penalty 1 --lr 1e-3 \
       --grad_clip 10 --threads 4 --device cuda --seed 0 --outdir $CAL
 fi
 # SKIP_SIREN=1 : pas de pre-entrainement SIREN (runs Cos-net seuls, par exemple a L = 8 ou 12)
