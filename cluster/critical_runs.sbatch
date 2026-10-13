@@ -14,8 +14,9 @@
 #          mode zero, central pres de la transition)
 # Graines : element pair -> 0, impair -> 1. Reprise automatique si un checkpoint existe.
 # N_STEPS (defaut 200 000) fixe la longueur des runs FNS ; il entre dans le nom du dossier.
+#   SIREN : N_STEPS_SIREN (defaut 15 000) et SIREN_DECAY (defaut 5000 derniers pas en decroissance).
 #   Mesure du temps par pas de la SIREN (1000 pas, graine 0), une fois critical_prep termine :
-#     sbatch --array=2 --time=02:00:00 --export=ALL,N_STEPS=1000 cluster/critical_runs.sbatch
+#     sbatch --array=2 --time=02:00:00 --export=ALL,N_STEPS_SIREN=1000,SIREN_DECAY=0 cluster/critical_runs.sbatch
 #   Puis tous les runs :
 #     sbatch --dependency=afterok:<job de critical_prep> cluster/critical_runs.sbatch
 # Autres tailles (ralentissement critique), meme m2, N = L/2 :
@@ -52,10 +53,20 @@ case $SLURM_ARRAY_TASK_ID in
        ARGS="--generator mlp --hidden $HIDDEN --depth 2 --batch_size 65536 --n_steps $N_STEPS --n_critic 5 \
              --lr_gen 1e-4 --lr_critic 3e-3 --penalty 1 --lr_schedule constant --ema_decay 0.9998 \
              --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
-  2|3) RUN=$BASE/FNS_SIREN_const_lrG_5e-5_B65536_E_${N_STEPS}_s$SEED
+  2|3) # Protocole SIREN (lecon de L = 6) : taux constants, puis decroissance cosinus sur les
+       # SIREN_DECAY derniers pas (defaut 5000) ; N_STEPS defaut 15 000 pour la SIREN.
+       # SIREN_DECAY=0 : taux constants sur tout le run (protocole des runs E_20000 de L = 6).
+       N_SIREN=${N_STEPS_SIREN:-15000}; SIREN_DECAY=${SIREN_DECAY:-5000}
+       if [ "$SIREN_DECAY" -gt 0 ]; then
+         SCHED="--lr_schedule cosine --lr_decay_start $((N_SIREN - SIREN_DECAY)) --lr_min_factor 0.05"
+         RUN=$BASE/FNS_SIREN_lrG_5e-5_B65536_E_${N_SIREN}_decay${SIREN_DECAY}_s$SEED
+       else
+         SCHED="--lr_schedule constant"
+         RUN=$BASE/FNS_SIREN_const_lrG_5e-5_B65536_E_${N_SIREN}_s$SEED
+       fi
        INIT="--critic_init $CAL --generator_init $BASE/SIREN_pretrain_s$SEED/siren_pretrained.pt"
-       ARGS="--batch_size 16384 --accum_gen 4 --accum_critic 4 --n_steps $N_STEPS --n_critic 5 \
-             --lr_gen 5e-5 --lr_critic 3e-3 --penalty 1 --lr_schedule constant --ema_decay 0.9998 \
+       ARGS="--batch_size 16384 --accum_gen 4 --accum_critic 4 --n_steps $N_SIREN --n_critic 5 \
+             --lr_gen 5e-5 --lr_critic 3e-3 --penalty 1 $SCHED --ema_decay 0.9998 \
              --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
   4|5|6|7)
        if [ $SLURM_ARRAY_TASK_ID -le 5 ]; then VAR=CTRL; FAM=""; else VAR=EXT; FAM="--probe_families L5 B12 Ma00 M0aa M5"; fi

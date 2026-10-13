@@ -112,6 +112,9 @@ TRAINING_KEYS = (
     'objective', 'probe_sd', 'probe_families', 'probe_weight', 'probe_norm_samples')
 
 
+SCHEDULE_KEYS = ('lr_schedule', 'lr_decay_start', 'lr_min_factor')
+
+
 def lr_factor(step, a):
     """Multiplier of both base learning rates at outer step `step`.
 
@@ -566,6 +569,9 @@ def arguments():
                    help='cosine: both learning rates decay from lr_decay_start to n_steps')
     p.add_argument('--lr_decay_start', type=int, default=0,
                    help='Outer step at which the cosine decay starts')
+    p.add_argument('--reschedule', action='store_true',
+                   help='With --resume: allow explicit --lr_schedule, --lr_decay_start and --lr_min_factor '
+                        'to replace the saved schedule (e.g. a final decay after a constant-rate phase)')
     p.add_argument('--lr_min_factor', type=float, default=0.05,
                    help='Final learning rates = lr_min_factor * base values')
     p.add_argument('--print_every', type=int, default=250)
@@ -597,6 +603,8 @@ def arguments():
             if '--' + arg in explicit and getattr(a, arg) != value:
                 p.error(f'--{arg}={getattr(a, arg)} conflicts with --generator_init ({value})')
             setattr(a, arg, value)
+    if a.reschedule and not a.resume:
+        p.error('--reschedule only applies with --resume')
     resumed = None
     if a.resume:
         resumed = torch.load(a.resume, map_location='cpu', weights_only=True)
@@ -608,6 +616,8 @@ def arguments():
                 # Option added after this checkpoint was written: the run never
                 # used it, so an explicit value applies from the resume step on.
                 continue
+            if a.reschedule and key in SCHEDULE_KEYS and '--' + key in explicit:
+                continue        # nouveau calendrier des taux, a partir du pas de reprise
             if '--' + key in explicit and getattr(a, key) != saved[key]:
                 p.error(f'--resume restores --{key}={saved[key]}; conflicting override')
             setattr(a, key, saved[key])
