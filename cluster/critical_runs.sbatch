@@ -1,15 +1,26 @@
 #!/bin/bash -l
-# Runs pres du point critique (m2 = M2, defaut -1.9 ; L = 6, N = 3, lambda = 0.5), apres
+# Runs pres du point critique (m2 = M2, defaut -1.9 ; L = 6, N = L/2 par defaut, variables L, N,
+# HIDDEN pour la largeur du Cos-net ; lambda = 0.5), apres
 # critical_prep.sbatch. Protocoles issus des tests a m2 = 1 (notes, annexe E) :
 #   0, 1 : FNS Cos-net, taux CONSTANTS (pas de decroissance, qui figeait les runs), lr_G 1e-4
-#          (comme l'ancien run qui convergeait le plus vite), lr_C 3e-3, n_c = 5, EMA, clip 1 / 10
+#          (comme l'ancien run qui convergeait le plus vite), lr_C 3e-3, n_c = 5, EMA, clip 1 / 10,
+#          batchs de 65 536 (critique et generateur : moins de bruit, convergence plus rapide a m2 = 1)
 #   2, 3 : FNS SIREN, memes taux que le protocole actuel (5e-5 / 3e-3), constants, EMA ; on
-#          montre le generateur instantane et l'EMA (decroissance retiree : a tester ici)
+#          montre le generateur instantane et l'EMA (decroissance retiree : a tester ici) ;
+#          batchs EFFECTIFS de 65 536 = 4 microbatchs de 16 384 (--accum_gen/--accum_critic 4 :
+#          65 536 SIREN d'un coup sur la grille 52^2 ne tiennent pas dans 40 Go)
 #   4, 5 : sondes fixes, controle R2/R4/R6 (--objective probes), 10 000 pas, batchs 65 536
 #   6, 7 : sondes fixes etendues : + L5 B12 Ma00 M0aa M5 (Ma00 et M0aa : correlations avec le
 #          mode zero, central pres de la transition)
 # Graines : element pair -> 0, impair -> 1. Reprise automatique si un checkpoint existe.
+# N_STEPS (defaut 200 000) fixe la longueur des runs FNS ; il entre dans le nom du dossier.
+#   Mesure du temps par pas de la SIREN (1000 pas, graine 0), une fois critical_prep termine :
+#     sbatch --array=2 --time=02:00:00 --export=ALL,N_STEPS=1000 cluster/critical_runs.sbatch
+#   Puis tous les runs :
 #     sbatch --dependency=afterok:<job de critical_prep> cluster/critical_runs.sbatch
+# Autres tailles (ralentissement critique), meme m2, N = L/2 :
+#     JOB=$(sbatch --parsable --export=ALL,L=12,SKIP_SIREN=1 cluster/critical_prep.sbatch)
+#     sbatch --dependency=afterok:$JOB --array=0,1 --export=ALL,L=12,HIDDEN=128 cluster/critical_runs.sbatch
 #SBATCH -J nnft_crit
 #SBATCH -o /ptmp/%u/nnft/logs/crit.%A_%a.out
 #SBATCH -e /ptmp/%u/nnft/logs/crit.%A_%a.err
@@ -19,28 +30,31 @@
 #SBATCH --gres=gpu:a100:1
 #SBATCH --cpus-per-task=18
 #SBATCH --mem=60000
-#SBATCH --time=14:00:00
+#SBATCH --time=24:00:00
 
 source ~/NNFT_moment_matching/cluster/common.sh
-M2=${M2:--1.9}; L=6; N=3
+M2=${M2:--1.9}; L=${L:-6}; N=${N:-$((L / 2))}        # cutoff fixe Lambda = 2 pi N / L = pi
+HIDDEN=${HIDDEN:-64}                                  # largeur du generateur Cos-net
+PROJ=$((4 * (4 * N + 1)))                             # grille de projection SIREN (52 pour N = 3)
 TAG=m2_${M2}_L${L}_N${N}
 BASE=$OUT/critical/$TAG
 CAL=$BASE/critic_hartree/critic_best.pt
 SEED=$((SLURM_ARRAY_TASK_ID % 2))
+N_STEPS=${N_STEPS:-200000}
 PHYS="--space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5"
 EVAL="--print_every 1000 --save_every 1000 --n_diag_samples 20000 --n_val_samples 500000 \
       --eval_batch_size 2048 --jackknife_blocks 20 --audit_steps 500 --n_audit_samples 65536 \
       --threads 4 --device cuda --seed $SEED"
 
 case $SLURM_ARRAY_TASK_ID in
-  0|1) RUN=$BASE/FNS_COSNET_const_lrG_1e-4_s$SEED
+  0|1) RUN=$BASE/FNS_COSNET_const_lrG_1e-4_B65536_E_${N_STEPS}_s$SEED
        INIT="--critic_init $CAL"
-       ARGS="--generator mlp --hidden 64 --depth 2 --batch_size 4096 --n_steps 200000 --n_critic 5 \
+       ARGS="--generator mlp --hidden $HIDDEN --depth 2 --batch_size 65536 --n_steps $N_STEPS --n_critic 5 \
              --lr_gen 1e-4 --lr_critic 3e-3 --penalty 1 --lr_schedule constant --ema_decay 0.9998 \
              --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
-  2|3) RUN=$BASE/FNS_SIREN_const_lrG_5e-5_s$SEED
+  2|3) RUN=$BASE/FNS_SIREN_const_lrG_5e-5_B65536_E_${N_STEPS}_s$SEED
        INIT="--critic_init $CAL --generator_init $BASE/SIREN_pretrain_s$SEED/siren_pretrained.pt"
-       ARGS="--batch_size 4096 --n_steps 200000 --n_critic 5 \
+       ARGS="--batch_size 16384 --accum_gen 4 --accum_critic 4 --n_steps $N_STEPS --n_critic 5 \
              --lr_gen 5e-5 --lr_critic 3e-3 --penalty 1 --lr_schedule constant --ema_decay 0.9998 \
              --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
   4|5|6|7)

@@ -1,5 +1,6 @@
 #!/bin/bash -l
-# Preparation des runs pres du point critique (m2 = M2, defaut -1.9 ; L = 6, N = 3, lambda = 0.5) :
+# Preparation des runs pres du point critique (m2 = M2, defaut -1.9 ; L = 6 et N = L/2 par defaut,
+# variables L, N ; lambda = 0.5) :
 #   1. calibration du critique contre la gaussienne de Hartree de CE point (10 000 pas : la
 #      divergence de depart y est 36 fois celle de m2 = 1, J* = 4.15 contre 0.115) ;
 #   2. pre-entrainement de la SIREN sur cette gaussienne, graines 0 et 1 (10 000 pas chacun).
@@ -8,6 +9,7 @@
 #     JOB=$(sbatch --parsable cluster/critical_prep.sbatch)
 #     sbatch --dependency=afterok:$JOB cluster/critical_runs.sbatch
 #     (autre point : --export=ALL,M2=-1.0 sur les deux commandes)
+#     Autre taille, Cos-net seul : --export=ALL,L=12,SKIP_SIREN=1
 #SBATCH -J nnft_crit_prep
 #SBATCH -o /ptmp/%u/nnft/logs/crit_prep.%j.out
 #SBATCH -e /ptmp/%u/nnft/logs/crit_prep.%j.err
@@ -19,7 +21,9 @@
 #SBATCH --time=04:00:00
 
 source ~/NNFT_moment_matching/cluster/common.sh
-M2=${M2:--1.9}; L=6; N=3
+M2=${M2:--1.9}; L=${L:-6}; N=${N:-$((L / 2))}        # cutoff fixe Lambda = 2 pi N / L = pi
+HIDDEN=${HIDDEN:-64}                                  # largeur du generateur Cos-net
+PROJ=$((4 * (4 * N + 1)))                             # grille de projection SIREN (52 pour N = 3)
 TAG=m2_${M2}_L${L}_N${N}
 CAL=$OUT/critical/$TAG/critic_hartree
 mkdir -p $OUT/critical/$TAG
@@ -29,11 +33,12 @@ if [ ! -f $CAL/critic_best.pt ]; then
       --batch_size 4096 --n_steps 10000 --hidden 128 128 --activation silu --penalty 1 --lr 1e-3 \
       --grad_clip 10 --threads 4 --device cuda --seed 0 --outdir $CAL
 fi
-for SEED in 0 1; do
+# SKIP_SIREN=1 : pas de pre-entrainement SIREN (runs Cos-net seuls, par exemple a L = 8 ou 12)
+for SEED in $([ "${SKIP_SIREN:-0}" = 1 ] || echo 0 1); do
   PRE=$OUT/critical/$TAG/SIREN_pretrain_s$SEED
   if [ ! -f $PRE/siren_pretrained.pt ]; then
     srun python -u pretrain_siren_hartree.py --space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5 \
-        --siren_hidden 16 --hyper_hidden 64 --hyper_depth 2 --proj_grid 52 \
+        --siren_hidden 16 --hyper_hidden 64 --hyper_depth 2 --proj_grid $PROJ \
         --omega0_first 6 --omega0_hidden 1 --sw_weight 10 --n_slices 64 \
         --batch_size 4096 --n_steps 10000 --lr 1e-3 --lr_min_factor 0.05 --grad_clip 10 \
         --eval_every 500 --threads 4 --device cuda --seed $SEED --outdir $PRE
