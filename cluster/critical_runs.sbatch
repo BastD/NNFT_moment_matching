@@ -59,11 +59,15 @@ case $SLURM_ARRAY_TASK_ID in
              --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
   4|5|6|7)
        if [ $SLURM_ARRAY_TASK_ID -le 5 ]; then VAR=CTRL; FAM=""; else VAR=EXT; FAM="--probe_families L5 B12 Ma00 M0aa M5"; fi
-       RUN=$BASE/SDPROBES_${VAR}_s$SEED
+       # LR_SD, SD_STEPS : taux et longueur des runs a sondes fixes (defauts 1e-3, 10 000) ; des
+       # valeurs non standard entrent dans le nom du dossier (relance stable : LR_SD=1e-4 SD_STEPS=30000)
+       LR_SD=${LR_SD:-1e-3}; SD_STEPS=${SD_STEPS:-10000}
+       SUFFIX=""; [ "$LR_SD" != 1e-3 ] || [ "$SD_STEPS" != 10000 ] && SUFFIX="_lr${LR_SD}_E${SD_STEPS}"
+       RUN=$BASE/SDPROBES_${VAR}${SUFFIX}_s$SEED
        INIT="--critic_init $CAL"
        ARGS="--generator mlp --hidden 64 --depth 2 --objective probes --probe_sd r246 $FAM \
-             --probe_norm_samples 65536 --batch_size_gen 65536 --batch_size_critic 4096 --n_steps 10000 \
-             --n_critic 1 --lr_gen 1e-3 --lr_critic 3e-3 --penalty 1 --lr_schedule constant \
+             --probe_norm_samples 65536 --batch_size_gen 65536 --batch_size_critic 4096 --n_steps $SD_STEPS \
+             --n_critic 1 --lr_gen $LR_SD --lr_critic 3e-3 --penalty 1 --lr_schedule constant \
              --grad_clip_gen 10 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
 esac
 echo "element $SLURM_ARRAY_TASK_ID, m2 = $M2, graine $SEED -> $RUN"
