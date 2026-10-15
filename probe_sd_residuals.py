@@ -129,7 +129,16 @@ def main():
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--outdir', default='output_mm/probe_residuals')
     p.add_argument('--top', type=int, default=15)
+    p.add_argument('--m2', type=float, default=THEORY['m2'])
+    p.add_argument('--lam', type=float, default=THEORY['lam'])
+    p.add_argument('--L', type=float, default=THEORY['L'])
+    p.add_argument('--n_modes', type=int, default=THEORY['n_modes'])
+    p.add_argument('--hmc_configs', default=None,
+                   help='un seul hmc_configs.npy de hmc_scan.py (--hmc_chains chaines concatenees), '
+                        'au lieu de --hmc_dir/s*/hmc_configs.npy')
+    p.add_argument('--hmc_chains', type=int, default=16)
     a = p.parse_args()
+    THEORY.update(m2=a.m2, lam=a.lam, L=a.L, n_modes=a.n_modes)
     torch.set_num_threads(a.threads)
     os.makedirs(a.outdir, exist_ok=True)
 
@@ -146,13 +155,18 @@ def main():
     for method in list(a.methods) + list(extra):
         runs = {}
         if method == 'HMC':
-            chains = sorted(glob.glob(os.path.join(a.hmc_dir, 's*', 'hmc_configs.npy')))
-            assert chains, f'pas de configurations HMC dans {a.hmc_dir}'
+            if a.hmc_configs:
+                allc = np.load(a.hmc_configs, mmap_mode='r')
+                per = len(allc) // a.hmc_chains
+                chains = [allc[i * per:(i + 1) * per] for i in range(a.hmc_chains)]
+            else:
+                chains = sorted(glob.glob(os.path.join(a.hmc_dir, 's*', 'hmc_configs.npy')))
+            assert len(chains), f'pas de configurations HMC dans {a.hmc_dir}'
 
             def hmc_batches():
                 # Blocs consecutifs de chaque chaine : erreurs robustes a l'autocorrelation
                 for f in chains:
-                    cfg = np.load(f)
+                    cfg = np.load(f) if isinstance(f, str) else np.asarray(f)
                     for blk in np.array_split(cfg, a.hmc_blocks_per_chain):
                         yield torch.from_numpy(blk.astype(np.float64))
             runs['all'] = hmc_batches

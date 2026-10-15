@@ -63,6 +63,20 @@ paired estimator over two independent batches. The critic is then only a
 monitor (--n_critic 0 allowed). --objective fisher+probes adds the probe loss,
 times --probe_weight, to the Fisher objective of the generator.
 
+Plateau stop (--plateau_window W > 0): at constant rates, the training critic's
+J is averaged over the last W updates and over the W before; the plateau is
+declared when the two means agree within --plateau_tol (relative) or within two
+standard errors (blocks, linear trend removed), --plateau_patience checks in a
+row (checked every W/10 updates, not before --plateau_min_step). With
+--plateau_window_frac f, W = max(W, f * step): the test then bears on the slope of
+J in log-time, which a fixed window misses when J decays slowly as a power law. A cosine decay of both rates then runs
+for --plateau_decay_steps updates (or --plateau_decay_frac times the plateau
+step), down to --lr_min_factor, and the run ends there: --n_steps is only the
+maximum length of the constant phase (if no plateau is found by then, the decay
+starts at n_steps, flagged as forced). Full copies of the run are kept in
+plateau_step<s>/ (when the decay starts) and final_step<e>/ (at the end); each
+is a run directory readable by audit_critic.py. No reference enters the test.
+
 At the end, --audit_steps 500 trains a COPY of the critic with the generator
 fixed, and evaluates it independently before/after. This does not alter the
 trained pair. Set --audit_steps 0 to omit this additional diagnostic.
@@ -74,6 +88,7 @@ Outputs:
   model_latest_config.json     : generator/physics settings
   critic_latest.pt             : loadable by load_critic_checkpoint
   critic_audit.pt              : final diagnostic critic copy, if requested
+  plateau_step<s>/, final_step<e>/ : frozen copies of the run (plateau stop only)
 
 Only COMPLETE updates are checkpointed, atomically. On interruption, resume
 the last saved checkpoint (at most save_every outer steps can be lost).
@@ -88,6 +103,7 @@ import copy
 import hashlib
 import math
 from pathlib import Path
+import shutil
 import sys
 import time
 
@@ -109,10 +125,14 @@ TRAINING_KEYS = (
     'siren_latent', 'hyper_hidden', 'hyper_depth', 'proj_grid', 'omega0_first',
     'omega0_hidden', 'ema_decay', 'lr_schedule', 'lr_decay_start', 'lr_min_factor',
     'critic_local_hidden', 'critic_local_stencil', 'critic_local_activation',
-    'objective', 'probe_sd', 'probe_families', 'probe_weight', 'probe_norm_samples')
+    'objective', 'probe_sd', 'probe_families', 'probe_weight', 'probe_norm_samples',
+    'plateau_window', 'plateau_tol', 'plateau_patience', 'plateau_min_step',
+    'plateau_decay_steps', 'plateau_decay_frac', 'plateau_window_frac')
 
 
-SCHEDULE_KEYS = ('lr_schedule', 'lr_decay_start', 'lr_min_factor')
+SCHEDULE_KEYS = ('lr_schedule', 'lr_decay_start', 'lr_min_factor',
+                 'plateau_window', 'plateau_tol', 'plateau_patience', 'plateau_min_step',
+                 'plateau_decay_steps', 'plateau_decay_frac', 'plateau_window_frac')
 
 
 def lr_factor(step, a):
@@ -125,6 +145,36 @@ def lr_factor(step, a):
         return 1.
     t = min(1., (step - a.lr_decay_start) / max(1, a.n_steps - a.lr_decay_start))
     return a.lr_min_factor + (1. - a.lr_min_factor) * 0.5 * (1. + math.cos(math.pi * t))
+
+
+def plateau_check(J, window, n_blocks=10):
+    """Compare the means of J over the last `window` updates and the `window` before.
+
+    Returns (mean_previous, mean_last, standard error of the difference), the errors
+    from n_blocks contiguous blocks per window (J is autocorrelated along the run),
+    after removing a linear trend of the block means: otherwise, while J still
+    falls, the trend itself would pass for noise and trigger a false plateau.
+    """
+    prev, last = J[-2 * window:-window], J[-window:]
+    out = []
+    t = [i - (n_blocks - 1) / 2 for i in range(n_blocks)]
+    stt = sum(u * u for u in t)
+    for x in (prev, last):
+        b = len(x) // n_blocks
+        means = [sum(x[i * b:(i + 1) * b]) / b for i in range(n_blocks)]
+        m = sum(means) / n_blocks
+        slope = sum(u * (y - m) for u, y in zip(t, means)) / stt
+        var = sum((y - m - slope * u) ** 2 for u, y in zip(t, means)) / (n_blocks - 2) / n_blocks
+        out.append((m, var))
+    (m1, v1), (m2, v2) = out
+    return m1, m2, math.sqrt(v1 + v2)
+
+
+def apply_plateau_schedule(a, plateau):
+    """Cosine decay from the plateau step to its end; lr_factor stays a pure function."""
+    a.lr_schedule = 'cosine'
+    a.lr_decay_start = plateau['step']
+    a.n_steps = plateau['end_step']
 
 
 @torch.no_grad()
@@ -570,10 +620,26 @@ def arguments():
     p.add_argument('--lr_decay_start', type=int, default=0,
                    help='Outer step at which the cosine decay starts')
     p.add_argument('--reschedule', action='store_true',
-                   help='With --resume: allow explicit --lr_schedule, --lr_decay_start and --lr_min_factor '
+                   help='With --resume: allow explicit --lr_schedule, --lr_decay_start, --lr_min_factor and --plateau_* '
                         'to replace the saved schedule (e.g. a final decay after a constant-rate phase)')
     p.add_argument('--lr_min_factor', type=float, default=0.05,
                    help='Final learning rates = lr_min_factor * base values')
+    p.add_argument('--plateau_window', type=int, default=0,
+                   help='Plateau stop: window W of training-critic J (updates); 0 = off. Requires '
+                        'constant rates; --n_steps is then the maximum constant phase')
+    p.add_argument('--plateau_window_frac', type=float, default=0.,
+                   help='Window grows with the run: W = max(plateau_window, frac * step), i.e. a test '
+                        'of the slope of J in log-time (0: fixed window)')
+    p.add_argument('--plateau_tol', type=float, default=0.05,
+                   help='Plateau if |mean(last W) - mean(previous W)| <= tol * |mean(last W)| '
+                        'or <= 2 standard errors')
+    p.add_argument('--plateau_patience', type=int, default=3,
+                   help='Consecutive positive checks (every W/10 updates) required')
+    p.add_argument('--plateau_min_step', type=int, default=None, help='Default 2 W')
+    p.add_argument('--plateau_decay_steps', type=int, default=None,
+                   help='Length of the final cosine decay after the plateau (updates)')
+    p.add_argument('--plateau_decay_frac', type=float, default=None,
+                   help='Or: decay length = frac * plateau step')
     p.add_argument('--print_every', type=int, default=250)
     p.add_argument('--save_every', type=int, default=100)
     p.add_argument('--n_diag_samples', type=int, default=20000)
@@ -673,7 +739,29 @@ def arguments():
         p.error('--lr_decay_start must be in [0, n_steps)')
     if len(a.critic_hidden) not in (1, 2) or min(a.critic_hidden) < 1:
         p.error('--critic_hidden requires one or two positive widths')
-    if resumed and a.n_steps and a.n_steps < resumed['step']:
+    if a.plateau_window:
+        if a.plateau_window < 20:
+            p.error('--plateau_window must be >= 20 (10 blocks per window)')
+        if a.lr_schedule != 'constant':
+            p.error('--plateau_window requires --lr_schedule constant (the decay is triggered by the plateau)')
+        if a.n_critic < 1:
+            p.error('--plateau_window uses the training critic: --n_critic must be >= 1')
+        if (a.plateau_decay_steps is None) == (a.plateau_decay_frac is None):
+            p.error('--plateau_window requires exactly one of --plateau_decay_steps, --plateau_decay_frac')
+        if a.plateau_decay_steps is not None and a.plateau_decay_steps < 1:
+            p.error('--plateau_decay_steps must be positive')
+        if a.plateau_decay_frac is not None and not 0. < a.plateau_decay_frac:
+            p.error('--plateau_decay_frac must be positive')
+        if not 0. <= a.plateau_window_frac < 0.5:
+            p.error('--plateau_window_frac must be in [0, 0.5)')
+        if not 0. < a.plateau_tol or a.plateau_patience < 1:
+            p.error('--plateau_tol must be positive and --plateau_patience >= 1')
+        if a.plateau_min_step is None:
+            a.plateau_min_step = 2 * a.plateau_window
+        if a.plateau_min_step < 2 * a.plateau_window:
+            p.error('--plateau_min_step must be >= 2 * plateau_window')
+    triggered = bool(resumed and resumed['results'].get('plateau'))
+    if resumed and a.n_steps and a.n_steps < resumed['step'] and not triggered:
         p.error('--n_steps is a TOTAL count and must be >= the saved step (or 0 for evaluation)')
     return a, resumed
 
@@ -775,7 +863,8 @@ def main():
             # from a checkpoint written without EMA).
             ema_start = resumed['step'] if resumed else 0
 
-    config = dict(arguments=vars(a), source=str(source_path), source_sha256=source_hash,
+    # Copie : la decroissance declenchee par le plateau modifie a, pas les arguments sauvegardes
+    config = dict(arguments=dict(vars(a)), source=str(source_path), source_sha256=source_hash,
                   torch_version=str(torch.__version__), critic_config=critic.configuration(),
                   generator_class=generator_class, global_z2=True, source_checks=checks,
                   physics=dict(space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
@@ -796,6 +885,12 @@ def main():
     results.setdefault('outliers', [])
     results['audit'] = None
     results['ema_start_step'] = ema_start
+    if a.plateau_window:
+        results.setdefault('plateau_checks', [])
+        if results.get('plateau'):
+            # Decay already triggered before the interruption: same calendar, same end.
+            apply_plateau_schedule(a, results['plateau'])
+    plateau_streak = 0
     step = resumed['step'] if resumed else 0
     warmup_done = resumed['warmup_done'] if resumed else 0
     critic_updates = resumed['critic_updates'] if resumed else 0
@@ -820,6 +915,13 @@ def main():
     if a.lr_schedule == 'cosine':
         print(f'lr: cosinus de x1 au pas {a.lr_decay_start} a x{a.lr_min_factor:g} au pas {a.n_steps}',
               flush=True)
+    if a.plateau_window:
+        print(f"Arret au plateau de J: fenetre {a.plateau_window}, tolerance {a.plateau_tol:g} ou 2 sigma, "
+              f"{a.plateau_patience} controles, pas >= {a.plateau_min_step}; puis decroissance cosinus de "
+              + (f'{a.plateau_decay_steps} pas' if a.plateau_decay_steps else f'{a.plateau_decay_frac:g} x le pas du plateau')
+              + f" jusqu'a x{a.lr_min_factor:g}; "
+              + (f"decroissance deja declenchee au pas {results['plateau']['step']}, fin au pas {a.n_steps}"
+                 if results.get('plateau') else f"phase constante d'au plus {a.n_steps} pas"), flush=True)
     if ema is not None:
         print(f'EMA du generateur: decay={a.ema_decay:g} (~{1 / (1 - a.ema_decay):.0f} pas), '
               f'depuis le pas {ema_start}; diagnostics, validation finale et audit sur l\'EMA',
@@ -851,6 +953,30 @@ def main():
                         space_dim=a.space_dim, n_modes=a.n_modes, L=a.L, m2=a.m2,
                         lam=a.lam, loss=a.objective, source=str(source_path)))
         write_json(outdir / 'fisher_training_results.json', results)
+
+    def snapshot(name):
+        """Frozen copy of the run directory files (a run readable by audit_critic.py)."""
+        target = outdir / name
+        target.mkdir(exist_ok=True)
+        for f in ('training_latest.pt', 'model_latest.pt', 'model_ema.pt', 'critic_latest.pt',
+                  'model_latest_config.json', 'fisher_training_config.json', 'fisher_training_results.json'):
+            if (outdir / f).exists():
+                shutil.copy2(outdir / f, target / f)
+        print(f'Copie figee du run -> {target}', flush=True)
+
+    def plateau_trigger(current_step, forced, check=None):
+        decay = (a.plateau_decay_steps if a.plateau_decay_steps is not None
+                 else max(1, round(a.plateau_decay_frac * current_step)))
+        results['plateau'] = dict(step=current_step, forced=forced, decay_steps=decay,
+                                  end_step=current_step + decay, check=check)
+        apply_plateau_schedule(a, results['plateau'])
+        pbar.total = a.n_steps
+        pbar.refresh()
+        tqdm.write(f"  [{current_step}] {'Pas de plateau avant n_steps : decroissance forcee' if forced else 'Plateau de J detecte'}"
+                   f" ; decroissance cosinus sur {decay} pas, fin au pas {a.n_steps}")
+        diagnostic(current_step)
+        save()
+        snapshot(f'plateau_step{current_step}')
 
     def measure(generator, n_samples, seed, n_health):
         out = evaluate(generator, critic, physics, physics.penalty_term, n_samples,
@@ -887,10 +1013,9 @@ def main():
         if not resumed or a.n_steps == 0:
             diagnostic(step)
             save()
-        #for next_step in range(step + 1, a.n_steps + 1):
-        for next_step in (pbar := tqdm(range(step + 1, a.n_steps + 1),
-                                       initial=step, total=a.n_steps,
-                                       desc='Fisher', unit='step')):
+        pbar = tqdm(initial=step, total=a.n_steps, desc='Fisher', unit='step')
+        while step < a.n_steps:
+            next_step = step + 1
             model.train()
             critic.train()
             factor = lr_factor(next_step, a)
@@ -942,6 +1067,24 @@ def main():
                 diagnostic(step)
             if step % a.save_every == 0 or step % a.print_every == 0 or step == a.n_steps:
                 save()
+            pbar.update(1)
+            if a.plateau_window and not results.get('plateau'):
+                every = max(1, a.plateau_window // 10)
+                window = max(a.plateau_window, int(a.plateau_window_frac * step))
+                if step >= max(a.plateau_min_step, 2 * window) and step % every == 0:
+                    J = [t['critic']['J'] for t in results['training'][-2 * window:]]
+                    if len(J) == 2 * window:
+                        m1, m2, se = plateau_check(J, window)
+                        ok = abs(m2 - m1) <= max(a.plateau_tol * abs(m2), 2. * se)
+                        plateau_streak = plateau_streak + 1 if ok else 0
+                        check = dict(step=step, window=window, J_previous=m1, J_last=m2, stderr=se, ok=ok,
+                                     streak=plateau_streak)
+                        results['plateau_checks'].append(check)
+                        if plateau_streak >= a.plateau_patience:
+                            plateau_trigger(step, False, check)
+                if not results.get('plateau') and step == a.n_steps:
+                    plateau_trigger(step, True)
+        pbar.close()
 
         print('Validation finale independante...', flush=True)
         final_seed = a.seed + 7000003 + step
@@ -964,6 +1107,8 @@ def main():
                 print(f"  Audit {label}: J={j['mean']:+.5e} +/- {j['stderr']:.2e}", flush=True)
         results['status'] = 'completed'
         save()
+        if a.plateau_window and results.get('plateau'):
+            snapshot(f'final_step{step}')
     except KeyboardInterrupt:
         print('\nInterrompu : le dernier checkpoint complet est conserve. '
               f'Reprendre avec --resume {outdir / "training_latest.pt"}', flush=True)

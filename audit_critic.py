@@ -67,10 +67,22 @@ from hunt_critic_outliers import build_generator
 # -----------------------------------------------------------------------------
 # Sources de configurations (toujours en coordonnees blanchies z = c / sigma_H)
 # -----------------------------------------------------------------------------
+def run_physics(run):
+    """Arguments physiques d'un run : train_fisher_phi4.py (fisher_training_config.json) ou
+    moment_matching_phi4.py (model_latest_config.json, runs a sondes fixes du papier)."""
+    if (run / 'fisher_training_config.json').exists():
+        return json.loads((run / 'fisher_training_config.json').read_text())['arguments']
+    return json.loads((run / 'model_latest_config.json').read_text())
+
+
 def generator_source(run, which, source, physics, device):
-    cfg = json.loads((run / 'fisher_training_config.json').read_text())
-    args = cfg['arguments']
-    gen = build_generator(source, physics, args, device)
+    args = run_physics(run)
+    if (run / 'fisher_training_config.json').exists():
+        gen = build_generator(source, physics, args, device)
+    else:
+        if args.get('model', 'mlp') != 'mlp':
+            raise ValueError(f"{run} : seul le generateur mlp de moment_matching_phi4.py est pris en charge")
+        gen = source.MLPSampler(physics.dim, args['hidden_dim'], args['depth'], z2=args.get('z2', True)).to(device)
     if which == 'auto':
         which = 'ema' if (run / 'model_ema.pt').exists() else 'latest'
     gen.load_state_dict(torch.load(run / f'model_{which}.pt', map_location=device))
@@ -228,11 +240,11 @@ def main():
     run_dir = Path(a.run) if a.run else None
 
     if a.source == 'run':
-        cfg = json.loads((run_dir / 'fisher_training_config.json').read_text())['arguments']
+        cfg = run_physics(run_dir)
         for key in ('space_dim', 'n_modes', 'L', 'm2', 'lam'):
             setattr(a, key, cfg[key])
         if a.penalty is None:
-            a.penalty = cfg['penalty']
+            a.penalty = cfg.get('penalty', 1.0)
     a.penalty = 1.0 if a.penalty is None else a.penalty
     physics = HartreeReference(source, a.n_modes, a.L, a.space_dim, a.m2, a.lam, device)
     physics.check_source(a.seed)

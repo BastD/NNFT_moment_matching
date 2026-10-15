@@ -15,6 +15,7 @@
 # Graines : element pair -> 0, impair -> 1. Reprise automatique si un checkpoint existe.
 # N_STEPS (defaut 200 000) fixe la longueur des runs FNS ; il entre dans le nom du dossier.
 #   SIREN : N_STEPS_SIREN (defaut 15 000) et SIREN_DECAY (defaut 5000 derniers pas en decroissance).
+#   SIREN_MICRO : microbatch SIREN (defaut 16 384 ; 4096 a L = 12, grille 100^2).
 #   Mesure du temps par pas de la SIREN (1000 pas, graine 0), une fois critical_prep termine :
 #     sbatch --array=2 --time=02:00:00 --export=ALL,N_STEPS_SIREN=1000,SIREN_DECAY=0 cluster/critical_runs.sbatch
 #   Puis tous les runs :
@@ -39,7 +40,10 @@ HIDDEN=${HIDDEN:-64}                                  # largeur du generateur Co
 PROJ=$((4 * (4 * N + 1)))                             # grille de projection SIREN (52 pour N = 3)
 TAG=m2_${M2}_L${L}_N${N}
 BASE=$OUT/critical/$TAG
-CAL=$BASE/critic_hartree/critic_best.pt
+CRITIC_WIDTH=${CRITIC_WIDTH:-128}                     # critique a deux couches de cette largeur
+CRITIC_HIDDEN="$CRITIC_WIDTH $CRITIC_WIDTH"
+CAL_DIR=critic_hartree; [ "$CRITIC_WIDTH" != 128 ] && CAL_DIR=critic_hartree_h$CRITIC_WIDTH
+CAL=$BASE/$CAL_DIR/critic_best.pt
 SEED=$((SLURM_ARRAY_TASK_ID % 2))
 N_STEPS=${N_STEPS:-200000}
 PHYS="--space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5"
@@ -52,7 +56,7 @@ case $SLURM_ARRAY_TASK_ID in
        INIT="--critic_init $CAL"
        ARGS="--generator mlp --hidden $HIDDEN --depth 2 --batch_size 65536 --n_steps $N_STEPS --n_critic 5 \
              --lr_gen 1e-4 --lr_critic 3e-3 --penalty 1 --lr_schedule constant --ema_decay 0.9998 \
-             --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
+             --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden $CRITIC_HIDDEN --critic_activation silu" ;;
   2|3) # Protocole SIREN (lecon de L = 6) : taux constants, puis decroissance cosinus sur les
        # SIREN_DECAY derniers pas (defaut 5000) ; N_STEPS defaut 15 000 pour la SIREN.
        # SIREN_DECAY=0 : taux constants sur tout le run (protocole des runs E_20000 de L = 6).
@@ -65,9 +69,12 @@ case $SLURM_ARRAY_TASK_ID in
          RUN=$BASE/FNS_SIREN_const_lrG_5e-5_B65536_E_${N_SIREN}_s$SEED
        fi
        INIT="--critic_init $CAL --generator_init $BASE/SIREN_pretrain_s$SEED/siren_pretrained.pt"
-       ARGS="--batch_size 16384 --accum_gen 4 --accum_critic 4 --n_steps $N_SIREN --n_critic 5 \
+       # SIREN_MICRO : microbatch (defaut 16 384) ; batch effectif toujours 65 536 par accumulation.
+       # Grands L : la grille de projection croit comme (4(4N+1))^2 (100^2 a L = 12) -> 4096.
+       MICRO=${SIREN_MICRO:-16384}; ACC=$((65536 / MICRO))
+       ARGS="--batch_size $MICRO --accum_gen $ACC --accum_critic $ACC --n_steps $N_SIREN --n_critic 5 \
              --lr_gen 5e-5 --lr_critic 3e-3 --penalty 1 $SCHED --ema_decay 0.9998 \
-             --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
+             --grad_clip_gen 1 --grad_clip_critic 10 --critic_hidden $CRITIC_HIDDEN --critic_activation silu" ;;
   4|5|6|7)
        if [ $SLURM_ARRAY_TASK_ID -le 5 ]; then VAR=CTRL; FAM=""; else VAR=EXT; FAM="--probe_families L5 B12 Ma00 M0aa M5"; fi
        # LR_SD, SD_STEPS : taux et longueur des runs a sondes fixes (defauts 1e-3, 10 000) ; des
@@ -79,7 +86,7 @@ case $SLURM_ARRAY_TASK_ID in
        ARGS="--generator mlp --hidden 64 --depth 2 --objective probes --probe_sd r246 $FAM \
              --probe_norm_samples 65536 --batch_size_gen 65536 --batch_size_critic 4096 --n_steps $SD_STEPS \
              --n_critic 1 --lr_gen $LR_SD --lr_critic 3e-3 --penalty 1 --lr_schedule constant \
-             --grad_clip_gen 10 --grad_clip_critic 10 --critic_hidden 128 128 --critic_activation silu" ;;
+             --grad_clip_gen 10 --grad_clip_critic 10 --critic_hidden $CRITIC_HIDDEN --critic_activation silu" ;;
 esac
 echo "element $SLURM_ARRAY_TASK_ID, m2 = $M2, graine $SEED -> $RUN"
 if [ -f $RUN/training_latest.pt ]; then START="--resume $RUN/training_latest.pt"; else START="$INIT"; fi

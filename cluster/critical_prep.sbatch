@@ -12,6 +12,9 @@
 #     Autre taille, calibration seule (a verifier avant les runs) : --export=ALL,L=12,SKIP_SIREN=1
 #     Duree de calibration : CAL_STEPS (defaut 10 000). Pour la refaire plus longue, supprimer
 #     d'abord $OUT/critical/<tag>/critic_hartree (une calibration terminee est sautee).
+#     Critique plus large (grands L : 128x128 sature a 83 % de J* a L = 12) : CRITIC_WIDTH=256,
+#     calibration dans critic_hartree_h256 ; passer la meme valeur a critical_runs.sbatch.
+#       sbatch --export=ALL,L=12,CRITIC_WIDTH=256 cluster/critical_prep.sbatch
 #SBATCH -J nnft_crit_prep
 #SBATCH -o /ptmp/%u/nnft/logs/crit_prep.%j.out
 #SBATCH -e /ptmp/%u/nnft/logs/crit_prep.%j.err
@@ -27,12 +30,15 @@ M2=${M2:--1.9}; L=${L:-6}; N=${N:-$((L / 2))}        # cutoff fixe Lambda = 2 pi
 HIDDEN=${HIDDEN:-64}                                  # largeur du generateur Cos-net
 PROJ=$((4 * (4 * N + 1)))                             # grille de projection SIREN (52 pour N = 3)
 TAG=m2_${M2}_L${L}_N${N}
-CAL=$OUT/critical/$TAG/critic_hartree
+CRITIC_WIDTH=${CRITIC_WIDTH:-128}                     # critique a deux couches de cette largeur
+CRITIC_HIDDEN="$CRITIC_WIDTH $CRITIC_WIDTH"
+CAL_DIR=critic_hartree; [ "$CRITIC_WIDTH" != 128 ] && CAL_DIR=critic_hartree_h$CRITIC_WIDTH
+CAL=$OUT/critical/$TAG/$CAL_DIR
 mkdir -p $OUT/critical/$TAG
 
 if [ ! -f $CAL/critic_best.pt ]; then
   srun python -u calibrate_fisher_hartree.py --space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5 \
-      --batch_size 4096 --n_steps ${CAL_STEPS:-10000} --hidden 128 128 --activation silu --penalty 1 --lr 1e-3 \
+      --batch_size 4096 --n_steps ${CAL_STEPS:-10000} --hidden $CRITIC_HIDDEN --activation silu --penalty 1 --lr 1e-3 \
       --grad_clip 10 --threads 4 --device cuda --seed 0 --outdir $CAL
 fi
 # SKIP_SIREN=1 : pas de pre-entrainement SIREN (runs Cos-net seuls, par exemple a L = 8 ou 12)
