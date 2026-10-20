@@ -123,7 +123,7 @@ TRAINING_KEYS = (
     'grad_clip_gen', 'grad_clip_critic', 'seed', 'critic_warmup_steps',
     'critic_hidden', 'critic_activation', 'generator', 'siren_hidden',
     'siren_latent', 'hyper_hidden', 'hyper_depth', 'proj_grid', 'omega0_first',
-    'omega0_hidden', 'ema_decay', 'lr_schedule', 'lr_decay_start', 'lr_min_factor',
+    'omega0_hidden', 'siren_direct', 'ema_decay', 'lr_schedule', 'lr_decay_start', 'lr_min_factor',
     'critic_local_hidden', 'critic_local_stencil', 'critic_local_activation',
     'objective', 'probe_sd', 'probe_families', 'probe_weight', 'probe_norm_samples',
     'plateau_window', 'plateau_tol', 'plateau_patience', 'plateau_min_step',
@@ -492,7 +492,7 @@ def critic_payload(critic, config, physics, step):
 
 def print_evaluation(label, result):
     p, f = result['physical'], result['fisher']
-    if result.get('siren'):
+    if result.get('siren'):            # None pour le generateur direct (pas de SIREN)
         h = result['siren']
         tqdm.write(f"  [{label}] SIREN repliement {h['grid']}^2 vs {h['reference_grid']}^2 : "
                    f"max={h['alias_max_over_sigma']:.2e} sigma_H, "
@@ -569,6 +569,9 @@ def arguments():
     p.add_argument('--hyper_depth', type=int, default=2, help='Hypernetwork hidden layers')
     p.add_argument('--proj_grid', type=int, default=None,
                    help='P_Lambda quadrature points per axis (default 2*(4N+1))')
+    p.add_argument('--siren_direct', action='store_true',
+                   help='Control generator: the hypernetwork outputs the coefficients c directly '
+                        '(no SIREN, no projection); pretrain with pretrain_siren_hartree.py --direct')
     p.add_argument('--omega0_first', type=float, default=6.)
     p.add_argument('--omega0_hidden', type=float, default=1.)
     p.add_argument('--generator_init', default=None,
@@ -664,8 +667,8 @@ def arguments():
         for key, arg in (('latent_dim', 'siren_latent'), ('hyper_hidden', 'hyper_hidden'),
                          ('hyper_depth', 'hyper_depth'), ('siren_hidden', 'siren_hidden'),
                          ('proj_grid', 'proj_grid'), ('omega0_first', 'omega0_first'),
-                         ('omega0_hidden', 'omega0_hidden')):
-            value = saved['siren_config'][key]
+                         ('omega0_hidden', 'omega0_hidden'), ('direct', 'siren_direct')):
+            value = saved['siren_config'].get(key, False if key == 'direct' else None)
             if '--' + arg in explicit and getattr(a, arg) != value:
                 p.error(f'--{arg}={getattr(a, arg)} conflicts with --generator_init ({value})')
             setattr(a, arg, value)
@@ -802,7 +805,7 @@ def main():
                                  hyper_hidden=a.hyper_hidden, hyper_depth=a.hyper_depth,
                                  siren_hidden=a.siren_hidden, proj_grid=a.proj_grid,
                                  omega0_first=a.omega0_first, omega0_hidden=a.omega0_hidden,
-                                 z2=True, device=device)
+                                 z2=True, device=device, direct=a.siren_direct)
             if not resumed:
                 print('ATTENTION : SIREN non pre-entraine, le depart n\'est PAS Hartree '
                       '(utiliser --generator_init).', flush=True)

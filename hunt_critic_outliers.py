@@ -36,7 +36,7 @@ def build_generator(source, physics, args, device):
                             hyper_hidden=args['hyper_hidden'], hyper_depth=args['hyper_depth'],
                             siren_hidden=args['siren_hidden'], proj_grid=args['proj_grid'],
                             omega0_first=args['omega0_first'], omega0_hidden=args['omega0_hidden'],
-                            z2=True, device=device)
+                            z2=True, device=device, direct=args.get('siren_direct', False))
     return source.MLPSampler(physics.dim, hidden=args['hidden'], depth=args['depth'],
                              z2=True).to(device)
 

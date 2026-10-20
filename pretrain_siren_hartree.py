@@ -176,6 +176,8 @@ def arguments():
     p.add_argument('--proj_grid', type=int, default=None, help='Defaut : 2*(4N+1)')
     p.add_argument('--omega0_first', type=float, default=6.)
     p.add_argument('--omega0_hidden', type=float, default=1.)
+    p.add_argument('--direct', action='store_true',
+                   help='Generateur de controle : l\'hypernetwork sort directement les c (pas de SIREN)')
     p.add_argument('--sw_weight', type=float, default=10.,
                    help='Poids de la Wasserstein tranchee (0 : ED seule)')
     p.add_argument('--n_slices', type=int, default=64,
@@ -220,7 +222,7 @@ def main():
                             hyper_hidden=a.hyper_hidden, hyper_depth=a.hyper_depth,
                             siren_hidden=a.siren_hidden, proj_grid=a.proj_grid,
                             omega0_first=a.omega0_first, omega0_hidden=a.omega0_hidden,
-                            z2=True, device=device)
+                            z2=True, device=device, direct=a.direct)
     opt = torch.optim.Adam(model.parameters(), lr=a.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.n_steps,
                                                        eta_min=a.lr * a.lr_min_factor)
@@ -282,7 +284,7 @@ def main():
                                 a.seed + 7000003)
     print_validation('final', results['final'])
     results['aliasing'] = ss.aliasing_diagnostic(model)
-    for row in results['aliasing']['rows']:
+    for row in results['aliasing'].get('rows', []):
         print(f"  repliement grille {row['n_side']:3d}: rel_err_max={row['rel_error_max']:.2e}"
               f" mode0={row['mode0_abs_error']:.2e}", flush=True)
     save('completed')

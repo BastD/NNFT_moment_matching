@@ -301,13 +301,19 @@ class SirenSampler(nn.Module):
 
     Contrat identique a MLPSampler : sample(n) -> (n, dim).
     Ne demarre PAS a Hartree : pre-entrainer avec pretrain_siren_hartree.py.
+
+    direct=True : generateur de CONTROLE, meme hypernetwork (latent -> hidden^depth)
+    mais la tete sort directement les D coefficients, c = b + head(hyper(eps)),
+    sans SIREN ni projection. Il isole l'effet de la couche SIREN de celui du
+    generateur (forme simple, sans le terme multiplicatif de MLPSampler).
     """
 
     def __init__(self, basis, latent_dim=None, hyper_hidden=64,
                  hyper_depth=2, siren_hidden=16, proj_grid=None,
                  omega0_first=6.0, omega0_hidden=1.0, z2=False,
-                 device='cpu'):
+                 device='cpu', direct=False):
         super().__init__()
+        self.direct = bool(direct)
         self.z2_symmetry = bool(z2)
         self.basis, self.dim = basis, basis.dim
         if latent_dim is None:
@@ -338,10 +344,15 @@ class SirenSampler(nn.Module):
         self.hyper = nn.Sequential(*layers)
         # Init PyTorch standard (non nulle) : chaque eps donne son propre SIREN
         # et tous les blocs de omega recoivent un gradient des le depart.
-        self.head = nn.Linear(d, self.spec.n_weights)
-        # Poids de base, entrainables, ajoutes a la sortie de l'hypernetwork :
-        # centre de la loi sur omega, a la convention SIREN standard.
-        self.base_weights = nn.Parameter(self._initial_weights(siren_hidden))
+        if self.direct:
+            # Controle : la tete donne c directement ; centre de la loi en 0.
+            self.head = nn.Linear(d, basis.dim)
+            self.base_weights = nn.Parameter(torch.zeros(basis.dim))
+        else:
+            self.head = nn.Linear(d, self.spec.n_weights)
+            # Poids de base, entrainables, ajoutes a la sortie de l'hypernetwork :
+            # centre de la loi sur omega, a la convention SIREN standard.
+            self.base_weights = nn.Parameter(self._initial_weights(siren_hidden))
         self.to(device)
 
     def config(self):
@@ -349,7 +360,7 @@ class SirenSampler(nn.Module):
         return dict(latent_dim=self.latent_dim, hyper_hidden=self.hyper_hidden,
                     hyper_depth=self.hyper_depth, siren_hidden=self.spec.hidden,
                     proj_grid=self.proj_grid, omega0_first=self.omega0_first,
-                    omega0_hidden=self.omega0_hidden, z2=self.z2_symmetry)
+                    omega0_hidden=self.omega0_hidden, z2=self.z2_symmetry, direct=self.direct)
 
     def _initial_weights(self, hidden):
         """Initialisation SIREN de Sitzmann et al."""
@@ -373,6 +384,8 @@ class SirenSampler(nn.Module):
 
     def field_coefficients(self, eps):
         """eps -> c (n, dim), sans le signe Z2."""
+        if self.direct:
+            return self.weights_from_latent(eps)      # la tete sort deja c
         omega = self.weights_from_latent(eps)
         return project_weights(self.spec, omega, self.coords, self.Pmat,
                                self.omega0_first, self.omega0_hidden)
@@ -447,6 +460,8 @@ def aliasing_diagnostic(model, n_samples=256, grids=None, seed=12345):
 
     A citer dans le papier : la grille retenue doit etre dans le plateau.
     """
+    if getattr(model, 'direct', False):
+        return dict(rows=[], direct=True)              # pas de SIREN : pas de repliement
     basis = model.basis
     if grids is None:
         base = 4 * basis.n_modes + 1
@@ -492,6 +507,8 @@ def siren_health(model, sigma, n_samples=256, seed=424242):
     Renvoie aussi l'amplitude de la premiere couche |omega0 W1|, qui pilote
     le contenu ultraviolet : sa croissance precede le repliement.
     """
+    if getattr(model, 'direct', False):
+        return None                                   # pas de SIREN : pas de repliement
     dev = model.Pmat.device
     gen = torch.Generator(device='cpu').manual_seed(seed)
     eps = torch.randn(n_samples, model.latent_dim, generator=gen).to(dev)
