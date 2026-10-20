@@ -24,7 +24,7 @@ just slowly.
 |---|---|
 | `moment_matching_phi4.py` | **The "source"**: Fourier basis, action, grids, Hartree, the Cos-net generator (`MLPSampler`). **Do not edit it.** Its SHA-256 is stored in every checkpoint, and `--resume` refuses a modified source. |
 | `calibrate_fisher_hartree.py` | Step 1: trains the critic against the exact Hartree Gaussian of the target point (known optimum, so its quality is measured). |
-| `siren_sampler.py` | The projected SIREN generator (hypernetwork → SIREN weights → field on a grid → projection on the modes), and the **direct control** generator (`direct=True`: the same hypernetwork outputs the `c_a` directly). |
+| `siren_sampler.py` | The projected SIREN generator (hypernetwork → SIREN weights → field on a grid → projection on the modes), and the **control generator** (`direct=True`): the same hypernetwork outputs the `c_a` directly. Since the Cos-net parameters are the `c_a`, this control is the **Cos-net architecture with a hypernetwork-type generator**, instead of the multiplicative Gaussian ansatz of `MLPSampler`. |
 | `pretrain_siren_hartree.py` | Step 2 (SIREN and direct generators only): pretrains the generator on the Hartree Gaussian, so that FNS starts from Hartree like the Cos-net. |
 | `train_fisher_phi4.py` | Step 3: FNS training (critic and generator), with checkpoints, diagnostics, final evaluation and a short audit. |
 | `fisher_critic.py` | The critic and the objective `J`. |
@@ -61,8 +61,9 @@ python pretrain_siren_hartree.py --space_dim 2 --n_modes 3 --L 6 --m2=-1.9 --lam
     --batch_size 4096 --n_steps 10000 --lr 1e-3 --lr_min_factor 0.05 --grad_clip 10 \
     --eval_every 500 --device cuda --seed 0 --outdir runs/L6/pretrain_siren13_s0
 
-# direct control: same command with --direct (choose --hyper_hidden 64 or 128; --proj_grid is unused)
-python pretrain_siren_hartree.py ... --direct --hyper_hidden 128 --outdir runs/L6/pretrain_direct128_s0
+# control (Cos-net with a hypernetwork-type generator): same command with --direct
+# (--hyper_hidden 64 or 135; --proj_grid is unused)
+python pretrain_siren_hartree.py ... --direct --hyper_hidden 135 --outdir runs/L6/pretrain_direct135_s0
 ```
 
 The final validation lines should show `var(z)` close to 1, small `|corr|max` and `|kurt|max`, and
@@ -124,8 +125,17 @@ Two seeds each (`--seed 0` and `1`, also in the pretraining), at L = 6, m² = �
 | Run | Pretraining | Training |
 |---|---|---|
 | SIREN, 13² grid | `--proj_grid 13` | as above |
-| Direct control, width 64 | `--direct --hyper_hidden 64` | as above |
-| Direct control, width 128 | `--direct --hyper_hidden 128` | as above |
+| Cos-net, hypernetwork-type generator, width 64 | `--direct --hyper_hidden 64` | as above |
+| Cos-net, hypernetwork-type generator, width 135 | `--direct --hyper_hidden 135` | as above |
+
+The two controls separate the generator from the architecture:
+
+- **width 64:** the same trunk as the SIREN hypernetwork (49 → 64 → 64), 10 594 parameters;
+- **width 135:** the same number of trainable parameters as the SIREN generator, 31 823 against 31 714.
+
+The SIREN layer has no parameters of its own: all its weights come from the hypernetwork. For reference,
+the current Cos-net generator (multiplicative ansatz, 64×2) has ~14k parameters; at m² = 1 a 256×2
+version (~104k) left U₄^loc unchanged.
 
 Then one SIREN run at L = 12 (`--n_modes 6 --L 12`, `D = 169`):
 - critic calibrated at width 256;
