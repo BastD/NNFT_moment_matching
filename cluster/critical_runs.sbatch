@@ -13,6 +13,8 @@
 #   6, 7 : sondes fixes etendues : + L5 B12 Ma00 M0aa M5 (Ma00 et M0aa : correlations avec le
 #          mode zero, central pres de la transition)
 # Graines : element pair -> 0, impair -> 1. Reprise automatique si un checkpoint existe.
+#   Autres graines : SEED=<s> impose la graine a tous les elements, ex. Cos-net, SDctl, SDext graine 2 :
+#     sbatch --array=0,4,6 --export=ALL,SEED=2,LR_SD=1e-4,SD_STEPS=30000 cluster/critical_runs.sbatch
 # N_STEPS (defaut 200 000) fixe la longueur des runs FNS ; il entre dans le nom du dossier.
 #   SIREN : N_STEPS_SIREN (defaut 15 000) et SIREN_DECAY (defaut 5000 derniers pas en decroissance).
 #   SIREN_MICRO : microbatch SIREN (defaut 16 384 ; 4096 a L = 12, grille 100^2).
@@ -44,7 +46,7 @@ CRITIC_WIDTH=${CRITIC_WIDTH:-128}                     # critique a deux couches 
 CRITIC_HIDDEN="$CRITIC_WIDTH $CRITIC_WIDTH"
 CAL_DIR=critic_hartree; [ "$CRITIC_WIDTH" != 128 ] && CAL_DIR=critic_hartree_h$CRITIC_WIDTH
 CAL=$BASE/$CAL_DIR/critic_best.pt
-SEED=$((SLURM_ARRAY_TASK_ID % 2))
+SEED=${SEED:-$((SLURM_ARRAY_TASK_ID % 2))}            # SEED=<s> : impose la graine (graines >= 2)
 N_STEPS=${N_STEPS:-200000}
 PHYS="--space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5"
 EVAL="--print_every 1000 --save_every 1000 --n_diag_samples 20000 --n_val_samples 500000 \
