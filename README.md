@@ -48,8 +48,8 @@ python calibrate_fisher_hartree.py --space_dim 2 --n_modes 3 --L 6 --m2=-1.9 --l
 ```
 
 Check `fraction_optimum_oracle` in `calibration_results.json` (key `final`): it should be ≥ 0.95.
-It is 0.99 at L = 6 with width 128, but only 0.83 at L = 12. At L = 12 use `--hidden 256 256`
-(or 512), and pass the same width to the training below (`--critic_hidden`).
+It is 0.99 at L = 6 with width 128, but only 0.83 at L = 12 (0.945 with 256, 0.974 with 512).
+At L = 12 use `--hidden 512 512`, and pass the same width to the training below (`--critic_hidden`).
 
 **2. Pretrain the generator on Hartree** (SIREN or direct control; not needed for the Cos-net):
 
@@ -138,9 +138,13 @@ the current Cos-net generator (multiplicative ansatz, 64×2) has ~14k parameters
 version (~104k) left U₄^loc unchanged.
 
 Then one SIREN run at L = 12 (`--n_modes 6 --L 12`, `D = 169`):
-- critic calibrated at width 256;
+- critic calibrated at width 512;
 - the grid of the same density, `--proj_grid 25` (= 4N+1);
-- `--critic_hidden 256 256` in the training.
+- `--hyper_hidden 256` in the pretraining and the training: the hypernetwork width must be at least D.
+  With the L = 6 value 64 < 169, rank(dc/deps) <= 64, the generated law has no density, and all six
+  seeds ended with chi2 about +9% while the witness stayed at J/J* ~ 2e-3. The scripts now refuse
+  hyper_hidden < D for a new run;
+- `--critic_hidden 512 512` in the training.
 
 Measured on CPU, a SIREN step on the 13² grid costs 3.3 Cos-net steps, against 52 on the 52² grid
 (on an A100 the 52² SIREN takes 2.7 s per update and the Cos-net 0.1 s).

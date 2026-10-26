@@ -41,6 +41,9 @@ M2=${M2:--1.9}; L=${L:-6}; N=${N:-$((L / 2))}        # cutoff fixe Lambda = 2 pi
 HIDDEN=${HIDDEN:-64}                                  # largeur du generateur Cos-net
 PROJ=$((4 * (4 * N + 1)))                             # grille de projection SIREN (52 pour N = 3)
 TAG=m2_${M2}_L${L}_N${N}
+D=$(((2 * N + 1) ** 2))                               # nombre de modes
+HYPER_HIDDEN=${HYPER_HIDDEN:-$([ $D -le 64 ] && echo 64 || echo 256)}   # comme critical_prep.sbatch
+PRE_TAG=SIREN_pretrain; [ "$HYPER_HIDDEN" != 64 ] && PRE_TAG=SIREN_pretrain_h$HYPER_HIDDEN
 BASE=$OUT/critical/$TAG
 CRITIC_WIDTH=${CRITIC_WIDTH:-128}                     # critique a deux couches de cette largeur
 CRITIC_HIDDEN="$CRITIC_WIDTH $CRITIC_WIDTH"
@@ -70,7 +73,7 @@ case $SLURM_ARRAY_TASK_ID in
          SCHED="--lr_schedule constant"
          RUN=$BASE/FNS_SIREN_const_lrG_5e-5_B65536_E_${N_SIREN}_s$SEED
        fi
-       INIT="--critic_init $CAL --generator_init $BASE/SIREN_pretrain_s$SEED/siren_pretrained.pt"
+       INIT="--critic_init $CAL --generator_init $BASE/${PRE_TAG}_s$SEED/siren_pretrained.pt"
        # SIREN_MICRO : microbatch (defaut 16 384) ; batch effectif toujours 65 536 par accumulation.
        # Grands L : la grille de projection croit comme (4(4N+1))^2 (100^2 a L = 12) -> 4096.
        MICRO=${SIREN_MICRO:-16384}; ACC=$((65536 / MICRO))

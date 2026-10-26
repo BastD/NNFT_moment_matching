@@ -809,6 +809,9 @@ def main():
             if not resumed:
                 print('ATTENTION : SIREN non pre-entraine, le depart n\'est PAS Hartree '
                       '(utiliser --generator_init).', flush=True)
+        if not resumed and model.max_rank < physics.dim:
+            raise SystemExit(f'rank(dc/deps) <= {model.max_rank} < D = {physics.dim}: use --hyper_hidden >= D '
+                    '(the generated law would have no density)')
         generator_class = 'siren_sampler.SirenSampler'
     else:
         model = source.MLPSampler(physics.dim, hidden=a.hidden, depth=a.depth, z2=True).to(device)

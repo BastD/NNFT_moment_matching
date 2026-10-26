@@ -223,6 +223,9 @@ def main():
                             siren_hidden=a.siren_hidden, proj_grid=a.proj_grid,
                             omega0_first=a.omega0_first, omega0_hidden=a.omega0_hidden,
                             z2=True, device=device, direct=a.direct)
+    if model.max_rank < physics.dim:
+        raise SystemExit(f'rank(dc/deps) <= {model.max_rank} < D = {physics.dim}: use --hyper_hidden >= D '
+                '(the generated law would have no density)')
     opt = torch.optim.Adam(model.parameters(), lr=a.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.n_steps,
                                                        eta_min=a.lr * a.lr_min_factor)

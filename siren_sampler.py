@@ -99,6 +99,7 @@ par mode n'en serait pas une.
 """
 import math
 import os
+import warnings
 
 import torch
 import torch.nn as nn
@@ -342,6 +343,17 @@ class SirenSampler(nn.Module):
             layers += [nn.Linear(d, hyper_hidden), nn.SiLU()]
             d = hyper_hidden
         self.hyper = nn.Sequential(*layers)
+        # Rang maximal de dc/deps : la plus petite largeur traversee (latent, couches
+        # cachees, omega pour la SIREN). En dessous de D, les tirages vivent sur une
+        # sous-variete : pas de densite, et le critique ne le voit pas (L = 12 avec
+        # hyper_hidden 64 < D = 169 : rang 64, chi2 +9 % a J/J* ~ 2e-3).
+        widths = [self.latent_dim] + [hyper_hidden] * hyper_depth
+        if not self.direct:
+            widths.append(self.spec.n_weights)
+        self.max_rank = min(widths)
+        if self.max_rank < basis.dim:
+            warnings.warn(f'SirenSampler : rang de dc/deps <= {self.max_rank} < D = {basis.dim} '
+                          '(hyper_hidden trop petit) : la loi de c n\'a pas de densite.')
         # Init PyTorch standard (non nulle) : chaque eps donne son propre SIREN
         # et tous les blocs de omega recoivent un gradient des le depart.
         if self.direct:

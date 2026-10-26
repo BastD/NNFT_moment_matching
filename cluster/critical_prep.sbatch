@@ -12,9 +12,12 @@
 #     Autre taille, calibration seule (a verifier avant les runs) : --export=ALL,L=12,SKIP_SIREN=1
 #     Duree de calibration : CAL_STEPS (defaut 10 000). Pour la refaire plus longue, supprimer
 #     d'abord $OUT/critical/<tag>/critic_hartree (une calibration terminee est sautee).
-#     Critique plus large (grands L : 128x128 sature a 83 % de J* a L = 12) : CRITIC_WIDTH=256,
-#     calibration dans critic_hartree_h256 ; passer la meme valeur a critical_runs.sbatch.
-#       sbatch --export=ALL,L=12,CRITIC_WIDTH=256 cluster/critical_prep.sbatch
+#     Critique plus large (grands L : a L = 12, 128x128 sature a 83 % de J*, 256x256 a 94.5 %,
+#     512x512 atteint 97.4 %) : CRITIC_WIDTH=512, calibration dans critic_hartree_h512 ; passer la
+#     meme valeur a critical_runs.sbatch.
+#       sbatch --export=ALL,L=12,CRITIC_WIDTH=512 cluster/critical_prep.sbatch
+#     HYPER_HIDDEN : largeur de l'hypernetwork SIREN (defaut 64 si D <= 64, 256 sinon ; doit etre
+#     >= D) ; une valeur autre que 64 entre dans le nom du dossier (SIREN_pretrain_h<W>_s<graine>).
 #SBATCH -J nnft_crit_prep
 #SBATCH -o /ptmp/%u/nnft/logs/crit_prep.%j.out
 #SBATCH -e /ptmp/%u/nnft/logs/crit_prep.%j.err
@@ -29,6 +32,11 @@ source ~/NNFT_moment_matching/cluster/common.sh
 M2=${M2:--1.9}; L=${L:-6}; N=${N:-$((L / 2))}        # cutoff fixe Lambda = 2 pi N / L = pi
 HIDDEN=${HIDDEN:-64}                                  # largeur du generateur Cos-net
 PROJ=$((4 * (4 * N + 1)))                             # grille de projection SIREN (52 pour N = 3)
+D=$(((2 * N + 1) ** 2))                               # nombre de modes (49 pour N = 3, 169 pour N = 6)
+# Largeur de l'hypernetwork SIREN : >= D, sinon rang(dc/deps) < D et la loi n'a pas de densite
+# (L = 12 avec 64 < 169 : chi2 +9 %, non vu par le temoin). Defaut 64 si D <= 64, 256 sinon.
+HYPER_HIDDEN=${HYPER_HIDDEN:-$([ $D -le 64 ] && echo 64 || echo 256)}
+PRE_TAG=SIREN_pretrain; [ "$HYPER_HIDDEN" != 64 ] && PRE_TAG=SIREN_pretrain_h$HYPER_HIDDEN
 TAG=m2_${M2}_L${L}_N${N}
 CRITIC_WIDTH=${CRITIC_WIDTH:-128}                     # critique a deux couches de cette largeur
 CRITIC_HIDDEN="$CRITIC_WIDTH $CRITIC_WIDTH"
@@ -43,10 +51,10 @@ if [ ! -f $CAL/critic_best.pt ]; then
 fi
 # SKIP_SIREN=1 : pas de pre-entrainement SIREN (runs Cos-net seuls, par exemple a L = 8 ou 12)
 for SEED in $([ "${SKIP_SIREN:-0}" = 1 ] || echo 0 1); do
-  PRE=$OUT/critical/$TAG/SIREN_pretrain_s$SEED
+  PRE=$OUT/critical/$TAG/${PRE_TAG}_s$SEED
   if [ ! -f $PRE/siren_pretrained.pt ]; then
     srun python -u pretrain_siren_hartree.py --space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5 \
-        --siren_hidden 16 --hyper_hidden 64 --hyper_depth 2 --proj_grid $PROJ \
+        --siren_hidden 16 --hyper_hidden $HYPER_HIDDEN --hyper_depth 2 --proj_grid $PROJ \
         --omega0_first 6 --omega0_hidden 1 --sw_weight 10 --n_slices 64 \
         --batch_size 4096 --n_steps 10000 --lr 1e-3 --lr_min_factor 0.05 --grad_clip 10 \
         --eval_every 500 --threads 4 --device cuda --seed $SEED --outdir $PRE
