@@ -18,6 +18,7 @@
 # N_STEPS (defaut 200 000) fixe la longueur des runs FNS ; il entre dans le nom du dossier.
 #   SIREN : N_STEPS_SIREN (defaut 15 000) et SIREN_DECAY (defaut 5000 derniers pas en decroissance).
 #   SIREN_MICRO : microbatch SIREN (defaut 16 384 ; 4096 a L = 12, grille 100^2).
+# SNAPSHOT_EVERY=K : copie figee generateur (EMA) + critique tous les K pas dans <run>/snapshots/ (defaut 0 : non).
 #   Mesure du temps par pas de la SIREN (1000 pas, graine 0), une fois critical_prep termine :
 #     sbatch --array=2 --time=02:00:00 --export=ALL,N_STEPS_SIREN=1000,SIREN_DECAY=0 cluster/critical_runs.sbatch
 #   Puis tous les runs :
@@ -54,7 +55,7 @@ N_STEPS=${N_STEPS:-200000}
 PHYS="--space_dim 2 --n_modes $N --L $L --m2=$M2 --lam 0.5"
 EVAL="--print_every 1000 --save_every 1000 --n_diag_samples 20000 --n_val_samples 500000 \
       --eval_batch_size 2048 --jackknife_blocks 20 --audit_steps 500 --n_audit_samples 65536 \
-      --threads 4 --device cuda --seed $SEED"
+      --threads 4 --device cuda --seed $SEED --snapshot_every ${SNAPSHOT_EVERY:-0}"
 
 case $SLURM_ARRAY_TASK_ID in
   0|1) RUN=$BASE/FNS_COSNET_const_lrG_1e-4_B65536_E_${N_STEPS}_s$SEED

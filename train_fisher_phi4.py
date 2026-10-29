@@ -645,6 +645,9 @@ def arguments():
                    help='Or: decay length = frac * plateau step')
     p.add_argument('--print_every', type=int, default=250)
     p.add_argument('--save_every', type=int, default=100)
+    p.add_argument('--snapshot_every', type=int, default=0,
+                   help='Every K updates, frozen copy of the generator (EMA if any) and critic in '
+                        'snapshots/step<K>, readable by audit_critic.py (~3 MB at hyper_hidden 256); 0: off')
     p.add_argument('--n_diag_samples', type=int, default=20000)
     p.add_argument('--n_val_samples', type=int, default=500000, help='Final independent test size')
     p.add_argument('--eval_batch_size', type=int, default=2048)
@@ -721,7 +724,8 @@ def arguments():
     for name in ('n_diag_samples', 'n_val_samples', 'n_audit_samples'):
         if getattr(a, name) < 2 * a.jackknife_blocks:
             p.error(f'--{name} must be >= 2 * jackknife_blocks')
-    for name in ('n_steps', 'n_modes', 'threads', 'seed', 'audit_steps', 'critic_warmup_steps'):
+    for name in ('n_steps', 'n_modes', 'threads', 'seed', 'audit_steps', 'critic_warmup_steps',
+                 'snapshot_every'):
         if getattr(a, name) < 0:
             p.error(f'--{name} must be nonnegative')
     # m2 <= 0 est permis (pres de la transition) : Hartree a toujours une racine positive si lam > 0
@@ -960,12 +964,16 @@ def main():
                         lam=a.lam, loss=a.objective, source=str(source_path)))
         write_json(outdir / 'fisher_training_results.json', results)
 
-    def snapshot(name):
-        """Frozen copy of the run directory files (a run readable by audit_critic.py)."""
+    def snapshot(name, light=False):
+        """Frozen copy of the run directory files (a run readable by audit_critic.py).
+        light : generateur (EMA s'il existe) + critique + configs, sans etat d'optimiseur."""
         target = outdir / name
-        target.mkdir(exist_ok=True)
-        for f in ('training_latest.pt', 'model_latest.pt', 'model_ema.pt', 'critic_latest.pt',
-                  'model_latest_config.json', 'fisher_training_config.json', 'fisher_training_results.json'):
+        target.mkdir(parents=True, exist_ok=True)
+        files = (('model_ema.pt' if ema is not None else 'model_latest.pt', 'critic_latest.pt',
+                  'model_latest_config.json', 'fisher_training_config.json') if light else
+                 ('training_latest.pt', 'model_latest.pt', 'model_ema.pt', 'critic_latest.pt',
+                  'model_latest_config.json', 'fisher_training_config.json', 'fisher_training_results.json'))
+        for f in files:
             if (outdir / f).exists():
                 shutil.copy2(outdir / f, target / f)
         print(f'Copie figee du run -> {target}', flush=True)
@@ -1071,8 +1079,11 @@ def main():
                 #print(f"  [{step}] train J_C={cmean['J']:+.3e}, J_G={gstats['J']:+.3e}, "
                 #      f"grad_C={cmean['grad_norm']:.3e}, grad_G={gstats['grad_norm']:.3e}", flush=True)
                 diagnostic(step)
-            if step % a.save_every == 0 or step % a.print_every == 0 or step == a.n_steps:
+            snap = a.snapshot_every and step % a.snapshot_every == 0
+            if snap or step % a.save_every == 0 or step % a.print_every == 0 or step == a.n_steps:
                 save()
+            if snap:    # etat AVANT une eventuelle instabilite (L = 12, largeur 256)
+                snapshot(f'snapshots/step{step}', light=True)
             pbar.update(1)
             if a.plateau_window and not results.get('plateau'):
                 every = max(1, a.plateau_window // 10)
