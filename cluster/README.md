@@ -91,3 +91,27 @@ rsync -av raven:/ptmp/<login>/nnft/hmc_scan ~/Documents/Recherche/NNFT_moment_ma
 
 Evaluation des nouveaux runs par le catalogue de sondes (CPU, apres rapatriement) :
 `EXTRA="NOM=dossier1,dossier2 ..." bash run_probe_residuals.sh`.
+
+## 8. L = 12, largeur 256 : plus de pas du critique (novembre 2026)
+
+Test du cycle limite critique-generateur des runs de F. (n_c = 5) : `l12_nc.sbatch`, n_c = 15
+par defaut (`N_CRITIC`), graines 0 et 1, protocole de la premiere tentative de F. (25 000 pas,
+decroissance apres 20 000), instantanes tous les 1000 pas. Les entrees de F. (archive
+`for_bastien.zip`, copie dans `output_mm/l12_fabian/archive/`) sont le critique Hartree calibre
+et les deux SIREN pre-entrainees de largeur 256, rangees dans `output_mm/l12_fabian/fabian_h256/`.
+
+```bash
+# depuis le Mac : code (sans l'archive de F.), puis les entrees de F.
+rsync -av --exclude output_mm --exclude .venv --exclude papier --exclude '__pycache__' \
+      --exclude '.ipynb_checkpoints' --exclude '*.ipynb' --exclude '*.zip' --exclude '*.key' \
+      --exclude '*.pptx' ./ raven:NNFT_moment_matching/
+ssh raven mkdir -p /ptmp/<login>/nnft/critical/m2_-1.9_L12_N6 /ptmp/<login>/nnft/logs
+rsync -av output_mm/l12_fabian/fabian_h256 raven:/ptmp/<login>/nnft/critical/m2_-1.9_L12_N6/
+# sur Raven : deux graines, puis un second job qui reprend si 22 h n'ont pas suffi
+J=$(sbatch --parsable cluster/l12_nc.sbatch)
+sbatch --dependency=afterany:$J cluster/l12_nc.sbatch
+tr '\r' '\n' < /ptmp/$USER/nnft/logs/l12nc.${J}_0.err | grep -o "[0-9]*/25000 \[[^]]*\]" | tail -1   # cadence (barre tqdm)
+# retour
+rsync -av --exclude 'training_latest.pt' raven:/ptmp/<login>/nnft/critical/m2_-1.9_L12_N6/FNS_siren25_h256_nc* \
+      ~/Documents/Recherche/NNFT_moment_matching/output_mm/l12_fabian/
+```
