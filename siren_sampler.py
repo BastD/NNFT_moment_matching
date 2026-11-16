@@ -453,7 +453,11 @@ def load_pretrained(path, basis, physics=None, device='cpu'):
         if bad:
             raise ValueError('Physique differente du pre-entrainement : ' +
                              ', '.join(f'{k}={saved[k]} (ckpt) vs {physics[k]}' for k in bad))
-    model = SirenSampler(basis, device=device, **payload['siren_config'])
+    config = dict(payload['siren_config'])
+    # 'skip' : option locale de F. (generateur de controle), absente ici ; False est sans effet
+    if config.pop('skip', False):
+        raise ValueError(f"{path} : skip=True (generateur de controle) n'est pas pris en charge ici.")
+    model = SirenSampler(basis, device=device, **config)
     model.load_state_dict(payload['state_dict'])
     return model, payload
 
