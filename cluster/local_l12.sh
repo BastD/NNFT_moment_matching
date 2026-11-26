@@ -61,6 +61,8 @@ try:
     t = json.load(open(sys.argv[1] + '/fisher_training_results.json'))['training']
 except Exception as e:
     sys.exit(f"pas encore de resultats ({e})")
+if not t:
+    sys.exit("pas encore d'historique (ecrit a la premiere sauvegarde, pas 250)")
 g = [s['generator']['grad_norm'] for s in t[-200:]]
 J = [s['generator']['J'] for s in t[-200:]]
 print(f"pas {t[-1]['step']} : grad_G median (200 derniers) {st.median(g):.2f}, max {max(g):.1f} ; "
