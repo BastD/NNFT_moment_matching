@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the paper below."
+title: "NNFT_moment_matching: numerical neural network field theory from Schwinger-Dyson identities"
+authors:
+  - family-names: Duboeuf
+    given-names: Bastien
+  - family-names: Ruehle
+    given-names: Fabian
+license: MIT
+repository-code: "https://github.com/BastD/NNFT_moment_matching"
+preferred-citation:
+  type: article
+  title: "Numerical neural network field theory from Schwinger-Dyson identities"
+  authors:
+    - family-names: Duboeuf
+      given-names: Bastien
+    - family-names: Ruehle
+      given-names: Fabian
+  year: 2026
+  month: 12
+  identifiers:
+    - type: other
+      value: "arXiv:2612.13464"
+      description: "arXiv preprint (hep-th)"
+  url: "https://arxiv.org/abs/2612.13464"
