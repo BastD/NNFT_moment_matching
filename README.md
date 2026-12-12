@@ -165,7 +165,7 @@ decays automatically: `--n_steps 40000 --plateau_window 2000 --plateau_tol 0.05 
 If you use this code, please cite:
 
 ```bibtex
-@article{Duboeuf:2026nnftsd,
+@article{Duboeuf:2026bzv,
     author = "Duboeuf, Bastien and Ruehle, Fabian",
     title = "{Numerical neural network field theory from Schwinger-Dyson identities}",
     eprint = "2612.13464",
